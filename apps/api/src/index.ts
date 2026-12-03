@@ -1216,9 +1216,6 @@ allegroCatalogApi.get('/listings', async (context) => {
             platformAccounts.active,
             true,
           ),
-          isNull(
-            platformListings.archivedAt,
-          ),
         ),
       )
 
