@@ -12,7 +12,6 @@ import { convergeAllegroListings, effectiveAllegroStock, evaluateAllegroMismatch
 import { buildBulkFinishMessage, formatBulkProgress, isBackgroundRefreshAllowed, type BulkProgress } from '../utils/bulkSyncOperation'
 import {
   getListingLifecycleState as getListingLifecycleStateUtil,
-  isListingArchived as isListingArchivedUtil,
   isListingConfirmedMissing as isListingConfirmedMissingUtil,
   isMutationBlocked as isMutationBlockedUtil,
 } from '../utils/allegroLifecycle'
@@ -1810,14 +1809,16 @@ function HomePage({
         selectedListingIds.includes(
           listing.id,
         ) &&
+        !isMutationBlockedUtil(listing) &&
         hasListingDifference(listing),
     ).length
   const unsavedDesiredListings =
     allegroListings.filter(
       (listing) =>
-        hasUnsavedDesiredPrice(listing) ||
-        hasUnsavedDesiredStock(listing) ||
-        hasUnsavedDesiredStatus(listing),
+        !isMutationBlockedUtil(listing) &&
+        (hasUnsavedDesiredPrice(listing) ||
+          hasUnsavedDesiredStock(listing) ||
+          hasUnsavedDesiredStatus(listing)),
     )
 
   const unsavedDesiredChangesCount =
@@ -2713,7 +2714,7 @@ Elmented ezeket a Commerce Hubba?`,
   const archivedListingsCount =
     selectedListingIds.filter((id) => {
       const listing = allegroListings.find((l) => l.id === id)
-      return listing ? isListingArchivedUtil(listing) : false
+      return listing ? getListingLifecycleState(listing) === 'CONFIRMED_MISSING' : false
     }).length
 
   const verifiableListingsCount =
@@ -2923,6 +2924,7 @@ Elmented ezeket a Commerce Hubba?`,
     const changedListings = allegroListings.filter(
       (listing) =>
         selectedListingIds.includes(listing.id) &&
+        !isMutationBlockedUtil(listing) &&
         hasListingDifference(listing),
     )
 
