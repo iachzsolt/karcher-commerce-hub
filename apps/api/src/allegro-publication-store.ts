@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, lte, sql } from 'drizzle-orm'
+import { and, desc, eq, gt, isNull, lte, sql } from 'drizzle-orm'
 import { allegroChangeEvents, createDatabase, listingDesiredStates, listingRemoteStates, platformAccounts, platformListings, platforms, products, schedulerLeases } from '@karcher-commerce-hub/database'
 import { PUBLICATION_LEASE_MS, type PublicationAudit, type PublicationCommand, type PublicationLeaseStore, type PublicationObservation, type PublicationSnapshot, type PublicationTarget } from './allegro-publication-operation.js'
 
@@ -40,7 +40,7 @@ export async function readPublicationSnapshot(database: Database, listingId: str
       from allegro_change_events e where e.listing_id=${platformListings.id} and e.event_type='SYNC' and e.source='INVENTORY_AUTOMATION'
       order by e.occurred_at desc,e.id desc limit 1),false)`,
     duplicateCount: sql<number>`(select count(*)::int from platform_listings x where x.product_id=${platformListings.productId}
-      and x.account_id=${platformListings.accountId} and x.marketplace=${platformListings.marketplace})`,
+      and x.account_id=${platformListings.accountId} and x.marketplace=${platformListings.marketplace} and x.archived_at is null)`,
     campaignBlocked: sql<boolean>`exists(select 1 from listing_campaigns c where c.listing_id=${platformListings.id}
       and coalesce(c.campaign_status,'') not in ('FINISHED','DECLINED') and coalesce(c.application_status,'') <> 'DECLINED'
       and not (c.external_application_id is null and coalesce(c.application_status,'') in ('PREPARED','SCHEDULED') and coalesce(c.campaign_status,'')='PREPARED'))`,
@@ -51,7 +51,8 @@ export async function readPublicationSnapshot(database: Database, listingId: str
     .innerJoin(platforms, eq(platforms.id, platformListings.platformId))
     .innerJoin(platformAccounts, eq(platformAccounts.id, platformListings.accountId))
     .where(and(eq(platformListings.id, listingId), eq(platformListings.accountId, accountId), eq(platformListings.marketplace, 'allegro-hu'),
-      eq(platforms.code, 'ALLEGRO'), eq(platformAccounts.active, true), eq(platformAccounts.environment, environment))).limit(1)
+      eq(platforms.code, 'ALLEGRO'), eq(platformAccounts.active, true), eq(platformAccounts.environment, environment),
+      isNull(platformListings.archivedAt))).limit(1)
   return row ?? null
 }
 

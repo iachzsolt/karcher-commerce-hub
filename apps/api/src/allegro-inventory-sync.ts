@@ -3,6 +3,7 @@
   desc,
   eq,
   inArray,
+  isNull,
 } from 'drizzle-orm'
 
 import {
@@ -71,6 +72,13 @@ export type AllegroInventorySyncRow = {
   duplicateOfferCount: number
 
   sourceMissing: boolean
+
+  /** When set, the listing is soft-archived and must not be mutated. */
+  archivedAt: Date | null
+
+  /** When set and archivedAt is null, the listing is confirmed remotely missing and mutations are blocked. */
+  verifiedMissingAt: Date | null
+  verifiedMissingReason: string | null
 }
 
 type ResolveInventoryInput = {
@@ -205,6 +213,15 @@ export async function resolveAllegroInventoryRows(
 
         publicationIntentId:
           listingDesiredStates.publicationIntentId,
+
+        archivedAt:
+          platformListings.archivedAt,
+
+        verifiedMissingAt:
+          platformListings.verifiedMissingAt,
+
+        verifiedMissingReason:
+          platformListings.verifiedMissingReason,
       })
       .from(platformListings)
       .innerJoin(
@@ -248,6 +265,9 @@ export async function resolveAllegroInventoryRows(
           eq(
             platformListings.accountId,
             input.accountId,
+          ),
+          isNull(
+            platformListings.archivedAt,
           ),
         ),
       )
@@ -342,6 +362,15 @@ export async function resolveAllegroInventoryRows(
 
           publicationIntentId:
             listing.publicationIntentId ?? null,
+
+          archivedAt:
+            listing.archivedAt ?? null,
+
+          verifiedMissingAt:
+            listing.verifiedMissingAt ?? null,
+
+          verifiedMissingReason:
+            listing.verifiedMissingReason ?? null,
 
           duplicateOfferCount:
             listingCountBySku.get(
@@ -1224,6 +1253,9 @@ export async function syncAllegroInventoryRows(
     reconcilableRows.map((row) => ({
       listingId: row.listingId,
       remoteStock: row.remoteStock,
+      archivedAt: row.archivedAt,
+      verifiedMissingAt: row.verifiedMissingAt,
+      verifiedMissingReason: row.verifiedMissingReason,
     })),
   )
 
@@ -1236,6 +1268,19 @@ export async function syncAllegroInventoryRows(
   })
 
   rowLoop: for (const row of rows) {
+    if (row.archivedAt) {
+      skipped += 1
+      results.push({ sku: row.sku, listingId: row.listingId, action: 'SKIP', status: 'ARCHIVED_SKIPPED' })
+      continue
+    }
+    if (
+      row.verifiedMissingAt !== null &&
+      row.archivedAt === null
+    ) {
+      skipped += 1
+      results.push({ sku: row.sku, listingId: row.listingId, action: 'SKIP', status: 'VERIFIED_MISSING_SKIPPED' })
+      continue
+    }
     if (row.autoStockSync === false) {
       skipped += 1
       results.push({ sku: row.sku, listingId: row.listingId, action: 'SKIP', status: 'AUTO_STOCK_SYNC_DISABLED' })
