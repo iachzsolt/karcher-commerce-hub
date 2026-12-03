@@ -945,8 +945,8 @@ allegroAuth.post(
       )
 
     if (
-      rowsToApply.length !==
-      requestedIds.size
+      requestedIds.size > 0 &&
+      rowsToApply.length !== requestedIds.size
     ) {
       const resolvedIds =
         new Set(
@@ -962,15 +962,48 @@ allegroAuth.post(
             !resolvedIds.has(listingId),
         )
 
-      return context.json(
-        {
-          status: 'error',
-          message:
-            'One or more requested listings are outside the resolved inventory scope',
-          missingListingIds,
-        },
-        409,
+      // Archived or confirmed-missing listings are intentionally excluded
+      // from the operational scope. Skip them silently instead of erroring.
+      const excludedRows = await db
+        .select({
+          id: platformListings.id,
+          archivedAt: platformListings.archivedAt,
+          verifiedMissingAt: platformListings.verifiedMissingAt,
+        })
+        .from(platformListings)
+        .where(
+          and(
+            inArray(platformListings.id, missingListingIds),
+            eq(platformListings.accountId, currentSession.platformAccountId),
+            eq(platformListings.marketplace, 'allegro-hu'),
+          ),
+        )
+
+      const excludedIds = new Set(
+        excludedRows
+          .filter(
+            (r) =>
+              r.archivedAt !== null ||
+              r.verifiedMissingAt !== null,
+          )
+          .map((r) => r.id),
       )
+
+      const genuinelyMissing = missingListingIds.filter(
+        (id) => !excludedIds.has(id),
+      )
+
+      if (genuinelyMissing.length > 0) {
+        return context.json(
+          {
+            status: 'error',
+            message:
+              'One or more requested listings are outside the resolved inventory scope',
+            missingListingIds: genuinelyMissing,
+          },
+          409,
+        )
+      }
     }
 
     if (rowsToApply.length > 100) {
@@ -1156,34 +1189,67 @@ allegroAuth.post('/inventory-sync', async (context) => {
           requestedIds.has(row.listingId),
         )
       : resolved.rows
+    if (
+      requestedIds.size > 0 &&
+      rowsToApply.length !== requestedIds.size
+    ) {
+      const resolvedIds =
+        new Set(
+          rowsToApply.map(
+            (row) =>
+              row.listingId,
+          ),
+        )
 
-  if (
-    requestedIds.size > 0 &&
-    rowsToApply.length !== requestedIds.size
-  ) {
-    const resolvedIds =
-      new Set(
-        rowsToApply.map(
-          (row) => row.listingId,
-        ),
+      const missingListingIds =
+        [...requestedIds].filter(
+          (listingId) =>
+            !resolvedIds.has(listingId),
+        )
+
+      // Archived or confirmed-missing listings are intentionally excluded
+      // from the operational scope. Skip them silently instead of erroring.
+      const excludedRows = await db
+        .select({
+          id: platformListings.id,
+          archivedAt: platformListings.archivedAt,
+          verifiedMissingAt: platformListings.verifiedMissingAt,
+        })
+        .from(platformListings)
+        .where(
+          and(
+            inArray(platformListings.id, missingListingIds),
+            eq(platformListings.accountId, currentSession.platformAccountId),
+            eq(platformListings.marketplace, 'allegro-hu'),
+          ),
+        )
+
+      const excludedIds = new Set(
+        excludedRows
+          .filter(
+            (r) =>
+              r.archivedAt !== null ||
+              r.verifiedMissingAt !== null,
+          )
+          .map((r) => r.id),
       )
 
-    const missingListingIds =
-      [...requestedIds].filter(
-        (listingId) =>
-          !resolvedIds.has(listingId),
+      const genuinelyMissing = missingListingIds.filter(
+        (id) => !excludedIds.has(id),
       )
 
-    return context.json(
-      {
-        status: 'error',
-        message:
-          'One or more requested listings are outside the resolved inventory scope',
-        missingListingIds,
-      },
-      409,
-    )
-  }
+      if (genuinelyMissing.length > 0) {
+        return context.json(
+          {
+            status: 'error',
+            message:
+              'One or more requested listings are outside the resolved inventory scope',
+            missingListingIds: genuinelyMissing,
+          },
+          409,
+        )
+      }
+    }
 
   if (rowsToApply.length > 100) {
     return context.json(
