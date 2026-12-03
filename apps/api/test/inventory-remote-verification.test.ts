@@ -939,7 +939,8 @@ void describe('zero-stock safety and visibility (B1)', () => {
     const failedListing = diagnostics.platforms[0].failedListings.items[0]
     assert.equal(failedListing.sku, 'ZERO-SKU')
     assert.match(failedListing.taskMessage ?? '', /REMOTE_UNVERIFIED_ZERO_STOCK/)
-assert.match(failedListing.taskMessage ?? '', /SYNC_HTTP_ERROR/)
+    assert.match(failedListing.taskMessage ?? '', /SYNC_HTTP_ERROR/)
+    assert.deepEqual(recorder.calls, ['pushStock:listing-ok'], 'only the verified listing was mutated')
   })
 })
 /* ------------------------------------------------------------------ *
