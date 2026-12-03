@@ -5927,6 +5927,571 @@ allegroAuth.get(
 )
 
 /*
+ * Soft-archive a locally tracked Allegro listing after confirming the offer
+ * no longer exists on Allegro (HTTP 404 with OfferNotFoundException).
+ *
+ * Mandatory:
+ * - Session + account/marketplace ownership verified before any DB write.
+ * - Fresh server-side upstream verification via GET /sale/product-offers/{offerId}.
+ * - Archive only when upstream returns HTTP 404 with OfferNotFoundException in
+ *   the error body. Generic HTTP 404 is insufficient.
+ * - Rejects auth errors (401/403), 429, 5xx, and network failures.
+ * - Rejects if the offer still exists on Allegro.
+ * - Standardized reason: OFFER_NOT_FOUND_CONFIRMED.
+ * - Idempotent: repeated requests for an already-archived listing succeed.
+ * - No stock, price, publication or deletion commands are sent to Allegro.
+ * - Existing publication lease is used to serialize against concurrent
+ *   mutation dispatch on the same listing.
+ */
+allegroAuth.post('/archive-listing/:listingId', async (context) => {
+  if (!currentSession) {
+    return context.json(
+      { status: 'error', message: 'Allegro account is not connected' },
+      401,
+    )
+  }
+
+  assertAllegroEnvironmentConfiguration()
+
+  const listingId = context.req.param('listingId')
+  const databaseUrl = process.env.DATABASE_URL
+  const apiUrl = process.env.ALLEGRO_API_URL
+
+  if (!databaseUrl || !apiUrl) {
+    return context.json(
+      { status: 'error', message: 'Database or Allegro API configuration is missing' },
+      500,
+    )
+  }
+
+  const db = createDatabase(databaseUrl)
+  const leaseStore = createPublicationLeaseStore(db)
+
+  // Capture session values before the lease callback (TS narrowing doesn't
+  // cross async boundaries).
+  const sessionPlatformAccountId = currentSession.platformAccountId
+  const sessionEnvironment = currentSession.environment
+  const sessionAccessToken = currentSession.accessToken
+
+  const target: PublicationTarget = {
+    listingId,
+    offerId: '',
+    accountId: sessionPlatformAccountId,
+  }
+
+  const result = await withPublicationLease(leaseStore, target, async () => {
+    const [row] = await db
+      .select({
+        listingId: platformListings.id,
+        offerId: platformListings.externalListingId,
+        accountId: platformListings.accountId,
+        marketplace: platformListings.marketplace,
+        archivedAt: platformListings.archivedAt,
+        archiveReason: platformListings.archiveReason,
+        verifiedMissingAt: platformListings.verifiedMissingAt,
+      })
+      .from(platformListings)
+      .innerJoin(
+        platformAccounts,
+        eq(platformAccounts.id, platformListings.accountId),
+      )
+      .innerJoin(
+        platforms,
+        eq(platforms.id, platformListings.platformId),
+      )
+      .where(
+        and(
+          eq(platformListings.id, listingId),
+          eq(platformListings.accountId, sessionPlatformAccountId),
+          eq(platformListings.marketplace, 'allegro-hu'),
+          eq(platforms.code, 'ALLEGRO'),
+          eq(platformAccounts.active, true),
+          eq(platformAccounts.environment, sessionEnvironment),
+        ),
+      )
+      .limit(1)
+
+    if (!row) {
+      return { status: 404, body: { status: 'error', message: 'Listing not found or outside account scope' } }
+    }
+
+    target.offerId = row.offerId ?? ''
+
+    // Idempotent: already archived with the standard reason.
+    if (row.archivedAt !== null && row.archiveReason === 'OFFER_NOT_FOUND_CONFIRMED') {
+      return {
+        status: 200,
+        body: {
+          status: 'ok',
+          message: 'Listing already archived',
+          listingId: row.listingId,
+          offerId: row.offerId,
+          archivedAt: row.archivedAt,
+          archiveReason: row.archiveReason,
+        },
+      }
+    }
+
+    // Archived with a different reason: do not overwrite.
+    if (row.archivedAt !== null) {
+      return {
+        status: 409,
+        body: {
+          status: 'error',
+          message: 'Listing is already archived',
+          listingId: row.listingId,
+          offerId: row.offerId,
+          archivedAt: row.archivedAt,
+          archiveReason: row.archiveReason,
+        },
+      }
+    }
+
+    if (!row.offerId) {
+      return { status: 400, body: { status: 'error', message: 'Listing has no Allegro offer id' } }
+    }
+
+    // Fresh server-side upstream verification.
+    let response: Response
+    try {
+      response = await allegroFetch(
+        apiUrl + '/sale/product-offers/' + encodeURIComponent(row.offerId),
+        {
+          headers: {
+            Authorization: 'Bearer ' + sessionAccessToken,
+            Accept: 'application/vnd.allegro.public.v1+json',
+            'Accept-Language': 'hu-HU',
+          },
+        },
+      )
+    } catch (error) {
+      const isTimeout =
+        error &&
+        typeof error === 'object' &&
+        (error as { name?: unknown }).name === 'TimeoutError'
+      return {
+        status: 502,
+        body: {
+          status: 'error',
+          message: isTimeout
+            ? 'Allegro request timed out'
+            : 'Allegro network failure',
+          listingId: row.listingId,
+          offerId: row.offerId,
+        },
+      }
+    }
+
+    if (response.ok) {
+      // Offer still exists on Allegro: clear verified-missing metadata if set (safe revalidation).
+      if (row.verifiedMissingAt) {
+        await db
+          .update(platformListings)
+          .set({
+            verifiedMissingAt: null,
+            verifiedMissingReason: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(platformListings.id, listingId))
+      }
+
+      return {
+        status: 409,
+        body: {
+          status: 'error',
+          message: 'Offer still exists on Allegro; cannot archive',
+          listingId: row.listingId,
+          offerId: row.offerId,
+        },
+      }
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      return { status: 401, body: { status: 'error', message: 'Allegro authentication failed' } }
+    }
+
+    if (response.status === 429) {
+      const retryAfter = response.headers.get('retry-after')
+      if (retryAfter) context.header('Retry-After', retryAfter)
+      return { status: 429, body: { status: 'error', message: 'Allegro rate limited; retry later' } }
+    }
+
+    if (response.status >= 500) {
+      return { status: 502, body: { status: 'error', message: 'Allegro upstream error' } }
+    }
+
+    // HTTP 404: verify it is OfferNotFoundException, not a generic 404.
+    if (response.status === 404) {
+      const bodyText = await response.text().catch(() => '')
+      let offerNotFound = false
+      try {
+        const parsed = JSON.parse(bodyText)
+        const errors = parsed?.errors
+        if (Array.isArray(errors)) {
+          offerNotFound = errors.some(
+            (e: Record<string, unknown>) => e?.code === 'OfferNotFoundException',
+          )
+        }
+      } catch {
+        // Invalid JSON body: generic 404, insufficient.
+      }
+
+      if (!offerNotFound) {
+        return {
+          status: 400,
+          body: {
+            status: 'error',
+            message: 'Generic HTTP 404 without OfferNotFoundException; cannot confirm offer is missing',
+            listingId: row.listingId,
+            offerId: row.offerId,
+          },
+        }
+      }
+    } else {
+      return {
+        status: 502,
+        body: {
+          status: 'error',
+          message: `Unexpected upstream status: ${response.status}`,
+          listingId: row.listingId,
+          offerId: row.offerId,
+        },
+      }
+    }
+
+    // Archive the listing: local DB write only, no Allegro commands.
+    const now = new Date()
+    const [updated] = await db
+      .update(platformListings)
+      .set({
+        archivedAt: now,
+        archiveReason: 'OFFER_NOT_FOUND_CONFIRMED',
+        verifiedMissingAt: now,
+        verifiedMissingReason: 'OFFER_NOT_FOUND_CONFIRMED',
+        updatedAt: now,
+      })
+      .where(eq(platformListings.id, listingId))
+      .returning({
+        listingId: platformListings.id,
+        offerId: platformListings.externalListingId,
+        archivedAt: platformListings.archivedAt,
+        archiveReason: platformListings.archiveReason,
+        verifiedMissingAt: platformListings.verifiedMissingAt,
+        verifiedMissingReason: platformListings.verifiedMissingReason,
+      })
+
+    return {
+      status: 200,
+      body: {
+        status: 'ok',
+        message: 'Listing archived',
+        listingId: updated.listingId,
+        offerId: updated.offerId,
+        archivedAt: updated.archivedAt,
+        archiveReason: updated.archiveReason,
+        verifiedMissingAt: updated.verifiedMissingAt,
+        verifiedMissingReason: updated.verifiedMissingReason,
+      },
+    }
+  })
+
+  if (result === null) {
+    return context.json(
+      { status: 'error', message: 'Archive operation is busy; please retry' },
+      409,
+    )
+  }
+
+  return context.json(result.body, result.status as 200 | 400 | 401 | 404 | 409 | 429 | 502)
+})
+
+/*
+ * Manually verify whether an Allegro offer is remotely missing.
+ *
+ * This breaks the circular dependency where the only way to establish
+ * confirmed-missing status was to archive first. It sets verifiedMissingAt
+ * / verifiedMissingReason when upstream returns HTTP 404 with
+ * OfferNotFoundException, and clears them when upstream returns HTTP 200
+ * (safe revalidation). It never archives, never sends stock/price/publication
+ * commands to Allegro, and never creates a scheduled job.
+ *
+ * Mandatory:
+ * - Session + account/marketplace ownership verified before any DB write.
+ * - Fresh server-side upstream verification via GET /sale/product-offers/{offerId}.
+ * - Sets verified-missing metadata only when upstream returns HTTP 404 with
+ *   OfferNotFoundException in the error body. Generic HTTP 404 is insufficient.
+ * - Clears verified-missing metadata when upstream returns HTTP 200 (offer
+ *   exists again — safe revalidation).
+ * - Rejects auth errors (401/403), 429, 5xx, and network failures.
+ * - Idempotent: repeated requests for the same listing succeed.
+ * - Uses the existing publication lease to serialize against concurrent
+ *   archive/mutation dispatch on the same listing.
+ * - No remote mutations: no stock, price, publication or deletion commands.
+ */
+allegroAuth.post('/verify-missing/:listingId', async (context) => {
+  if (!currentSession) {
+    return context.json(
+      { status: 'error', message: 'Allegro account is not connected' },
+      401,
+    )
+  }
+
+  assertAllegroEnvironmentConfiguration()
+
+  const listingId = context.req.param('listingId')
+  const databaseUrl = process.env.DATABASE_URL
+  const apiUrl = process.env.ALLEGRO_API_URL
+
+  if (!databaseUrl || !apiUrl) {
+    return context.json(
+      { status: 'error', message: 'Database or Allegro API configuration is missing' },
+      500,
+    )
+  }
+
+  const db = createDatabase(databaseUrl)
+  const leaseStore = createPublicationLeaseStore(db)
+
+  // Capture session values before the lease callback (TS narrowing doesn't
+  // cross async boundaries).
+  const sessionPlatformAccountId = currentSession.platformAccountId
+  const sessionEnvironment = currentSession.environment
+  const sessionAccessToken = currentSession.accessToken
+
+  const target: PublicationTarget = {
+    listingId,
+    offerId: '',
+    accountId: sessionPlatformAccountId,
+  }
+
+  const result = await withPublicationLease(leaseStore, target, async () => {
+    const [row] = await db
+      .select({
+        listingId: platformListings.id,
+        offerId: platformListings.externalListingId,
+        accountId: platformListings.accountId,
+        marketplace: platformListings.marketplace,
+        archivedAt: platformListings.archivedAt,
+        archiveReason: platformListings.archiveReason,
+        verifiedMissingAt: platformListings.verifiedMissingAt,
+        verifiedMissingReason: platformListings.verifiedMissingReason,
+      })
+      .from(platformListings)
+      .innerJoin(
+        platformAccounts,
+        eq(platformAccounts.id, platformListings.accountId),
+      )
+      .innerJoin(
+        platforms,
+        eq(platforms.id, platformListings.platformId),
+      )
+      .where(
+        and(
+          eq(platformListings.id, listingId),
+          eq(platformListings.accountId, sessionPlatformAccountId),
+          eq(platformListings.marketplace, 'allegro-hu'),
+          eq(platforms.code, 'ALLEGRO'),
+          eq(platformAccounts.active, true),
+          eq(platformAccounts.environment, sessionEnvironment),
+        ),
+      )
+      .limit(1)
+
+    if (!row) {
+      return { status: 404, body: { status: 'error', message: 'Listing not found or outside account scope' } }
+    }
+
+    target.offerId = row.offerId ?? ''
+
+    // Idempotent: already confirmed missing with the standard reason.
+    if (
+      row.verifiedMissingAt !== null &&
+      row.verifiedMissingReason === 'OFFER_NOT_FOUND_CONFIRMED' &&
+      row.archivedAt === null
+    ) {
+      return {
+        status: 200,
+        body: {
+          status: 'ok',
+          message: 'Listing already verified as remotely missing',
+          listingId: row.listingId,
+          offerId: row.offerId,
+          verifiedMissingAt: row.verifiedMissingAt,
+          verifiedMissingReason: row.verifiedMissingReason,
+        },
+      }
+    }
+
+    // Archived listings cannot be re-verified as confirmed missing.
+    if (row.archivedAt !== null) {
+      return {
+        status: 409,
+        body: {
+          status: 'error',
+          message: 'Listing is archived; cannot set confirmed-missing status',
+          listingId: row.listingId,
+          offerId: row.offerId,
+          archivedAt: row.archivedAt,
+          archiveReason: row.archiveReason,
+        },
+      }
+    }
+
+    if (!row.offerId) {
+      return { status: 400, body: { status: 'error', message: 'Listing has no Allegro offer id' } }
+    }
+
+    // Fresh server-side upstream verification.
+    let response: Response
+    try {
+      response = await allegroFetch(
+        apiUrl + '/sale/product-offers/' + encodeURIComponent(row.offerId),
+        {
+          headers: {
+            Authorization: 'Bearer ' + sessionAccessToken,
+            Accept: 'application/vnd.allegro.public.v1+json',
+            'Accept-Language': 'hu-HU',
+          },
+        },
+      )
+    } catch (error) {
+      const isTimeout =
+        error &&
+        typeof error === 'object' &&
+        (error as { name?: unknown }).name === 'TimeoutError'
+      return {
+        status: 502,
+        body: {
+          status: 'error',
+          message: isTimeout
+            ? 'Allegro request timed out'
+            : 'Allegro network failure',
+          listingId: row.listingId,
+          offerId: row.offerId,
+        },
+      }
+    }
+
+    if (response.ok) {
+      // Offer still exists on Allegro: clear verified-missing metadata if set (safe revalidation).
+      if (row.verifiedMissingAt !== null) {
+        await db
+          .update(platformListings)
+          .set({
+            verifiedMissingAt: null,
+            verifiedMissingReason: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(platformListings.id, listingId))
+      }
+
+      return {
+        status: 200,
+        body: {
+          status: 'ok',
+          message: 'Offer exists on Allegro; confirmed-missing status cleared',
+          listingId: row.listingId,
+          offerId: row.offerId,
+          verifiedMissingAt: null,
+          verifiedMissingReason: null,
+        },
+      }
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      return { status: 401, body: { status: 'error', message: 'Allegro authentication failed' } }
+    }
+
+    if (response.status === 429) {
+      const retryAfter = response.headers.get('retry-after')
+      if (retryAfter) context.header('Retry-After', retryAfter)
+      return { status: 429, body: { status: 'error', message: 'Allegro rate limited; retry later' } }
+    }
+
+    if (response.status >= 500) {
+      return { status: 502, body: { status: 'error', message: 'Allegro upstream error' } }
+    }
+
+    // HTTP 404: verify it is OfferNotFoundException, not a generic 404.
+    if (response.status === 404) {
+      const bodyText = await response.text().catch(() => '')
+      let offerNotFound = false
+      try {
+        const parsed = JSON.parse(bodyText)
+        const errors = parsed?.errors
+        if (Array.isArray(errors)) {
+          offerNotFound = errors.some(
+            (e: Record<string, unknown>) => e?.code === 'OfferNotFoundException',
+          )
+        }
+      } catch {
+        // Invalid JSON body: generic 404, insufficient.
+      }
+
+      if (!offerNotFound) {
+        return {
+          status: 400,
+          body: {
+            status: 'error',
+            message: 'Generic HTTP 404 without OfferNotFoundException; cannot confirm offer is missing',
+            listingId: row.listingId,
+            offerId: row.offerId,
+          },
+        }
+      }
+    } else {
+      return {
+        status: 502,
+        body: {
+          status: 'error',
+          message: `Unexpected upstream status: ${response.status}`,
+          listingId: row.listingId,
+          offerId: row.offerId,
+        },
+      }
+    }
+
+    // Mark the listing as confirmed remotely missing (no archiving).
+    const now = new Date()
+    const [updated] = await db
+      .update(platformListings)
+      .set({
+        verifiedMissingAt: now,
+        verifiedMissingReason: 'OFFER_NOT_FOUND_CONFIRMED',
+        updatedAt: now,
+      })
+      .where(eq(platformListings.id, listingId))
+      .returning({
+        listingId: platformListings.id,
+        offerId: platformListings.externalListingId,
+        verifiedMissingAt: platformListings.verifiedMissingAt,
+        verifiedMissingReason: platformListings.verifiedMissingReason,
+      })
+
+    return {
+      status: 200,
+      body: {
+        status: 'ok',
+        message: 'Listing verified as remotely missing',
+        listingId: updated.listingId,
+        offerId: updated.offerId,
+        verifiedMissingAt: updated.verifiedMissingAt,
+        verifiedMissingReason: updated.verifiedMissingReason,
+      },
+    }
+  })
+
+  if (result === null) {
+    return context.json(
+      { status: 'error', message: 'Verify operation is busy; please retry' },
+      409,
+    )
+  }
+
+  return context.json(result.body, result.status as 200 | 400 | 401 | 404 | 409 | 429 | 502)
+})
+
+/*
  * Read-only diagnostics for one Allegro stock quantity command.
  *
  * - Administrators only; the command id must be a UUID.
@@ -7264,52 +7829,108 @@ allegroAuth.post('/push-price/:listingId', async (context) => {
   const listingId = context.req.param('listingId')
   const db = createDatabase(databaseUrl)
 
-  const [row] = await db
-    .select({
-      listingId: platformListings.id,
-      offerId: platformListings.externalListingId,
-      marketplace: platformListings.marketplace,
+  // Capture session values before the lease callback (TS narrowing does not
+  // cross async boundaries).
+  const priceAccessToken = currentSession.accessToken
+  const priceAccountId = currentSession.platformAccountId
 
-      desiredPriceMinor:
-        listingDesiredStates.regularPriceMinor,
-
-      priceLocked:
-        listingDesiredStates.priceLocked,
-    })
-    .from(platformListings)
-    .innerJoin(
-      listingDesiredStates,
-      eq(
-        listingDesiredStates.listingId,
-        platformListings.id,
-      ),
-    )
-    .where(
-      eq(platformListings.id, listingId),
-    )
-    .limit(1)
-
-  if (!row) {
-    return context.json(
-      {
-        status: 'error',
-        message: 'Listing or desired state was not found',
-      },
-      404,
-    )
+  /*
+   * Publication lease guards the price mutation against a concurrent archive
+   * (or any other publication operation) on the same listing. The row is
+   * re-read inside the lease so `archivedAt` is fresh, never the stale
+   * in-memory value read before the lease was acquired.
+   */
+  const priceTarget: PublicationTarget = {
+    listingId,
+    offerId: '',
+    accountId: priceAccountId,
   }
 
-  if (row.marketplace !== 'allegro-hu') {
-    return context.json(
-      {
-        status: 'error',
-        message: 'Only allegro-hu listings are supported',
-      },
-      400,
-    )
-  }
+  const priceResult = await withPublicationLease(
+    createPublicationLeaseStore(db),
+    priceTarget,
+    async () => {
+      const [row] = await db
+        .select({
+          listingId: platformListings.id,
+          offerId: platformListings.externalListingId,
+          marketplace: platformListings.marketplace,
 
-  const pricePolicy = (await loadAllegroPricePolicies(db, [listingId])).get(listingId)
+          desiredPriceMinor:
+            listingDesiredStates.regularPriceMinor,
+
+          priceLocked:
+            listingDesiredStates.priceLocked,
+
+          archivedAt:
+            platformListings.archivedAt,
+
+          verifiedMissingAt:
+            platformListings.verifiedMissingAt,
+
+          verifiedMissingReason:
+            platformListings.verifiedMissingReason,
+        })
+        .from(platformListings)
+        .innerJoin(
+          listingDesiredStates,
+          eq(
+            listingDesiredStates.listingId,
+            platformListings.id,
+          ),
+        )
+        .where(
+          eq(platformListings.id, listingId),
+        )
+        .limit(1)
+
+      if (!row) {
+        return context.json(
+          {
+            status: 'error',
+            message: 'Listing or desired state was not found',
+          },
+          404,
+        )
+      }
+
+      priceTarget.offerId = row.offerId ?? ''
+
+      if (row.archivedAt) {
+        return context.json(
+          {
+            status: 'error',
+            message: 'Listing is archived; price mutations are not allowed',
+          },
+          409,
+        )
+      }
+
+      if (
+        row.verifiedMissingAt !== null &&
+        row.archivedAt === null
+      ) {
+        return context.json(
+          {
+            status: 'error',
+            message:
+              'Listing is confirmed remotely missing; mutations blocked until archived or revalidated.',
+          },
+          409,
+        )
+      }
+
+      if (row.marketplace !== 'allegro-hu') {
+        return context.json(
+          {
+            status: 'error',
+            message: 'Only allegro-hu listings are supported',
+          },
+          400,
+        )
+      }
+
+      const pricePolicy = (await loadAllegroPricePolicies(db, [listingId])).get(listingId)
   const automatic = context.req.header('X-Commerce-Hub-Price-Automation') === 'true'
   const scheduleEndId = context.req.header('X-Commerce-Hub-Price-Schedule-End')
   let isDueScheduleEnd = false
@@ -7384,7 +8005,7 @@ allegroAuth.post('/push-price/:listingId', async (context) => {
       method: 'PUT',
       headers: {
         Authorization:
-          `Bearer ${currentSession.accessToken}`,
+          `Bearer ${priceAccessToken}`,
 
         Accept:
           'application/vnd.allegro.public.v1+json',
@@ -7473,7 +8094,7 @@ allegroAuth.post('/push-price/:listingId', async (context) => {
       {
         headers: {
           Authorization:
-            `Bearer ${currentSession.accessToken}`,
+            `Bearer ${priceAccessToken}`,
 
           Accept:
             'application/vnd.allegro.public.v1+json',
@@ -7566,6 +8187,20 @@ allegroAuth.post('/push-price/:listingId', async (context) => {
     },
     202,
   )
+    },
+  )
+
+  if (priceResult === null) {
+    return context.json(
+      {
+        status: 'error',
+        message: 'Price operation is busy; please retry',
+      },
+      409,
+    )
+  }
+
+  return priceResult
 })
 
 allegroAuth.post('/push-stock/:listingId', async (context) => {
@@ -7599,43 +8234,94 @@ allegroAuth.post('/push-stock/:listingId', async (context) => {
   const listingId = context.req.param('listingId')
   const db = createDatabase(databaseUrl)
 
-  const [row] = await db
-    .select({
-      listingId: platformListings.id,
-      offerId: platformListings.externalListingId,
-
-      desiredStock:
-        listingDesiredStates.desiredStock,
-
-      stockLocked:
-        listingDesiredStates.stockLocked,
-      observedStock: listingRemoteStates.stockAvailable,
-    })
-    .from(platformListings)
-    .innerJoin(
-      listingDesiredStates,
-      eq(
-        listingDesiredStates.listingId,
-        platformListings.id,
-      ),
-    )
-    .leftJoin(listingRemoteStates, eq(listingRemoteStates.listingId, platformListings.id))
-    .where(
-      eq(platformListings.id, listingId),
-    )
-    .limit(1)
-
-  if (!row) {
-    return context.json(
-      {
-        status: 'error',
-        message: 'Listing or desired state was not found',
-      },
-      404,
-    )
+  /*
+   * Publication lease guards the stock mutation against a concurrent archive
+   * (or any other publication operation) on the same listing. The row is
+   * re-read inside the lease so `archivedAt` is fresh, never the stale
+   * in-memory value read before the lease was acquired.
+   */
+  const stockTarget: PublicationTarget = {
+    listingId,
+    offerId: '',
+    accountId: currentSession.platformAccountId,
   }
 
-  if (row.desiredStock === null) {
+  const stockResult = await withPublicationLease(
+    createPublicationLeaseStore(db),
+    stockTarget,
+    async () => {
+      const [row] = await db
+        .select({
+          listingId: platformListings.id,
+          offerId: platformListings.externalListingId,
+
+          desiredStock:
+            listingDesiredStates.desiredStock,
+
+          stockLocked:
+            listingDesiredStates.stockLocked,
+          observedStock: listingRemoteStates.stockAvailable,
+
+          archivedAt:
+            platformListings.archivedAt,
+
+          verifiedMissingAt:
+            platformListings.verifiedMissingAt,
+
+          verifiedMissingReason:
+            platformListings.verifiedMissingReason,
+        })
+        .from(platformListings)
+        .innerJoin(
+          listingDesiredStates,
+          eq(
+            listingDesiredStates.listingId,
+            platformListings.id,
+          ),
+        )
+        .leftJoin(listingRemoteStates, eq(listingRemoteStates.listingId, platformListings.id))
+        .where(
+          eq(platformListings.id, listingId),
+        )
+        .limit(1)
+
+      if (!row) {
+        return context.json(
+          {
+            status: 'error',
+            message: 'Listing or desired state was not found',
+          },
+          404,
+        )
+      }
+
+      stockTarget.offerId = row.offerId ?? ''
+
+      if (row.archivedAt) {
+        return context.json(
+          {
+            status: 'error',
+            message: 'Listing is archived; stock mutations are not allowed',
+          },
+          409,
+        )
+      }
+
+      if (
+        row.verifiedMissingAt !== null &&
+        row.archivedAt === null
+      ) {
+        return context.json(
+          {
+            status: 'error',
+            message:
+              'Listing is confirmed remotely missing; mutations blocked until archived or revalidated.',
+          },
+          409,
+        )
+      }
+
+      if (row.desiredStock === null) {
     return context.json(
       {
         status: 'error',
@@ -8004,6 +8690,20 @@ allegroAuth.post('/push-stock/:listingId', async (context) => {
     }),
     502,
   )
+    },
+  )
+
+  if (stockResult === null) {
+    return context.json(
+      {
+        status: 'error',
+        message: 'Stock operation is busy; please retry',
+      },
+      409,
+    )
+  }
+
+  return stockResult
 })
 async function readAllegroPublication(offerId: string, accessToken: string) {
   const response = await allegroFetch(`${process.env.ALLEGRO_API_URL}/sale/product-offers/${encodeURIComponent(offerId)}`, {
@@ -9641,6 +10341,12 @@ allegroAuth.post('/sync-selected', async (context) => {
     new Set<string>()
 
   for (const listingId of listingIds) {
+    const leaseStore = createPublicationLeaseStore(db)
+    const syncTarget: PublicationTarget = {
+      listingId,
+      offerId: '',
+      accountId: currentSession.platformAccountId,
+    }
     const [row] = await db
       .select({
         listingId: platformListings.id,
@@ -9665,6 +10371,15 @@ allegroAuth.post('/sync-selected', async (context) => {
 
         desiredPublicationStatus:
           listingDesiredStates.desiredPublicationStatus,
+
+        archivedAt:
+          platformListings.archivedAt,
+
+        verifiedMissingAt:
+          platformListings.verifiedMissingAt,
+
+        verifiedMissingReason:
+          platformListings.verifiedMissingReason,
       })
       .from(platformListings)
       .leftJoin(
@@ -9696,6 +10411,34 @@ allegroAuth.post('/sync-selected', async (context) => {
         listingId,
         status: 'failed',
         message: 'Listing not found',
+      })
+
+      continue
+    }
+
+    if (row.archivedAt) {
+      skipped += 1
+
+      results.push({
+        listingId,
+        status: 'skipped',
+        message: 'Listing is archived',
+      })
+
+      continue
+    }
+
+    if (
+      row.verifiedMissingAt !== null &&
+      row.archivedAt === null
+    ) {
+      skipped += 1
+
+      results.push({
+        listingId,
+        status: 'skipped',
+        message:
+          'Listing is confirmed remotely missing; mutations blocked until archived or revalidated.',
       })
 
       continue
@@ -9761,136 +10504,179 @@ allegroAuth.post('/sync-selected', async (context) => {
     let stockDetails: unknown = null
     let publicationDetails: unknown = null
 
-    if (priceChanged) {
-      const response =
-        await allegroAuth.request(
-          `/push-price/${encodeURIComponent(
+    /*
+     * Acquire the publication lease before dispatching any mutation for this
+     * listing. Inside the lease the archive flag is re-checked against a fresh
+     * read: if the listing was archived since the outer read, the mutations are
+     * skipped. A busy lease (another archive/publication in flight) also skips
+     * this listing rather than dispatching a conflicting write.
+     */
+    const syncOutcome = await withPublicationLease(
+      leaseStore,
+      syncTarget,
+      async () => {
+        syncTarget.offerId = row.externalListingId ?? ''
+
+        const [fresh] = await db
+          .select({ archivedAt: platformListings.archivedAt })
+          .from(platformListings)
+          .where(eq(platformListings.id, listingId))
+          .limit(1)
+
+        if (fresh?.archivedAt) {
+          skipped += 1
+
+          results.push({
             listingId,
-          )}`,
-          {
-            method: 'POST',
-          },
-        )
+            status: 'skipped',
+            message: 'Listing is archived',
+          })
 
-      priceDetails = await response
-        .json()
-        .catch(() => null)
+          return
+        }
 
-      if (!response.ok) {
-        priceStatus = 'failed'
-      } else if (response.status === 202) {
-        priceStatus = 'pending'
-      } else if ((priceDetails as { skipped?: boolean } | null)?.skipped) {
-        priceStatus = 'not-needed'
-      } else {
-        priceStatus = 'success'
-      }
-    }
+        if (priceChanged) {
+          const response =
+            await allegroAuth.request(
+              `/push-price/${encodeURIComponent(
+                listingId,
+              )}`,
+              {
+                method: 'POST',
+              },
+            )
 
-    if (stockChanged) {
-      const response =
-        await allegroAuth.request(
-          `/push-stock/${encodeURIComponent(
-            listingId,
-          )}`,
-          {
-            method: 'POST',
-          },
-        )
+          priceDetails = await response
+            .json()
+            .catch(() => null)
 
-      stockDetails = await response
-        .json()
-        .catch(() => null)
+          if (!response.ok) {
+            priceStatus = 'failed'
+          } else if (response.status === 202) {
+            priceStatus = 'pending'
+          } else if ((priceDetails as { skipped?: boolean } | null)?.skipped) {
+            priceStatus = 'not-needed'
+          } else {
+            priceStatus = 'success'
+          }
+        }
 
-      if (!response.ok) {
-        stockStatus = 'failed'
-      } else if (response.status === 202) {
-        stockStatus = 'pending'
-      } else if ((stockDetails as { skipped?: boolean } | null)?.skipped) {
-        stockStatus = 'not-needed'
-      } else {
-        stockStatus = 'success'
-      }
-    }
+        if (stockChanged) {
+          const response =
+            await allegroAuth.request(
+              `/push-stock/${encodeURIComponent(
+                listingId,
+              )}`,
+              {
+                method: 'POST',
+              },
+            )
 
-    if (publicationChanged) {
-      const response =
-        await allegroAuth.request(
-          `/push-status/${encodeURIComponent(
-            listingId,
-          )}`,
-          {
-            method: 'POST',
-          },
-        )
+          stockDetails = await response
+            .json()
+            .catch(() => null)
 
-      publicationDetails = await response
-        .json()
-        .catch(() => null)
+          if (!response.ok) {
+            stockStatus = 'failed'
+          } else if (response.status === 202) {
+            stockStatus = 'pending'
+          } else if ((stockDetails as { skipped?: boolean } | null)?.skipped) {
+            stockStatus = 'not-needed'
+          } else {
+            stockStatus = 'success'
+          }
+        }
 
-      if (!response.ok) {
-        publicationStatus = 'failed'
-      } else if (response.status === 202) {
-        publicationStatus = 'pending'
-      } else {
-        publicationStatus = 'success'
-      }
-    }
+        if (publicationChanged) {
+          const response =
+            await allegroAuth.request(
+              `/push-status/${encodeURIComponent(
+                listingId,
+              )}`,
+              {
+                method: 'POST',
+              },
+            )
 
-    const hasFailure =
-      priceStatus === 'failed' ||
-      stockStatus === 'failed' ||
-      publicationStatus === 'failed'
+          publicationDetails = await response
+            .json()
+            .catch(() => null)
 
-    const hasPending =
-      priceStatus === 'pending' ||
-      stockStatus === 'pending' ||
-      publicationStatus === 'pending'
+          if (!response.ok) {
+            publicationStatus = 'failed'
+          } else if (response.status === 202) {
+            publicationStatus = 'pending'
+          } else {
+            publicationStatus = 'success'
+          }
+        }
 
-    const noWrites = priceStatus === 'not-needed' && stockStatus === 'not-needed' && publicationStatus === 'not-needed'
+        const hasFailure =
+          priceStatus === 'failed' ||
+          stockStatus === 'failed' ||
+          publicationStatus === 'failed'
 
-    if (hasFailure) {
-      failed += 1
-    } else if (hasPending) {
-      pending += 1
-    } else if (noWrites) {
+        const hasPending =
+          priceStatus === 'pending' ||
+          stockStatus === 'pending' ||
+          publicationStatus === 'pending'
+
+        const noWrites = priceStatus === 'not-needed' && stockStatus === 'not-needed' && publicationStatus === 'not-needed'
+
+        if (hasFailure) {
+          failed += 1
+        } else if (hasPending) {
+          pending += 1
+        } else if (noWrites) {
+          skipped += 1
+        } else {
+          succeeded += 1
+        }
+
+        const hasWriteResult =
+          priceStatus === 'success' ||
+          priceStatus === 'pending' ||
+          stockStatus === 'success' ||
+          stockStatus === 'pending' ||
+          publicationStatus === 'success' ||
+          publicationStatus === 'pending'
+
+        if (
+          hasWriteResult &&
+          row.externalListingId
+        ) {
+          refreshOfferIds.add(
+            row.externalListingId,
+          )
+        }
+
+        results.push({
+          listingId,
+          status: hasFailure
+            ? 'failed'
+            : hasPending
+              ? 'pending'
+              : noWrites ? 'skipped' : 'success',
+          price: priceStatus,
+          stock: stockStatus,
+          stockComparison,
+          publication: publicationStatus,
+          priceDetails,
+          stockDetails,
+          publicationDetails,
+        })
+      },
+    )
+
+    if (syncOutcome === null) {
       skipped += 1
-    } else {
-      succeeded += 1
+
+      results.push({
+        listingId,
+        status: 'skipped',
+        message: 'Publication operation busy',
+      })
     }
-
-    const hasWriteResult =
-      priceStatus === 'success' ||
-      priceStatus === 'pending' ||
-      stockStatus === 'success' ||
-      stockStatus === 'pending' ||
-      publicationStatus === 'success' ||
-      publicationStatus === 'pending'
-
-    if (
-      hasWriteResult &&
-      row.externalListingId
-    ) {
-      refreshOfferIds.add(
-        row.externalListingId,
-      )
-    }
-
-    results.push({
-      listingId,
-      status: hasFailure
-        ? 'failed'
-        : hasPending
-          ? 'pending'
-          : noWrites ? 'skipped' : 'success',
-      price: priceStatus,
-      stock: stockStatus,
-      stockComparison,
-      publication: publicationStatus,
-      priceDetails,
-      stockDetails,
-      publicationDetails,
-    })
   }
 
   let refreshStatus:

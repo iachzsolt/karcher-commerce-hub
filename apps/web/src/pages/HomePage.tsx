@@ -10,6 +10,12 @@ import { needsInactivePublicationVerification } from '../utils/publicationFreshn
 import { shouldRunHomeBackgroundFreshness } from '../utils/polling'
 import { convergeAllegroListings, effectiveAllegroStock, evaluateAllegroMismatch, type ListingPricePolicy, type ListingStockPolicy } from '../utils/allegroMismatch'
 import { buildBulkFinishMessage, formatBulkProgress, isBackgroundRefreshAllowed, type BulkProgress } from '../utils/bulkSyncOperation'
+import {
+  getListingLifecycleState as getListingLifecycleStateUtil,
+  isListingArchived as isListingArchivedUtil,
+  isListingConfirmedMissing as isListingConfirmedMissingUtil,
+  isMutationBlocked as isMutationBlockedUtil,
+} from '../utils/allegroLifecycle'
 
 const pricePolicyLabels = {
   BASE: 'alapár', SCHEDULE: 'aktív kedvezmény', CAMPAIGN_POLICY: 'Allegro-kampány – megfigyelt listaár elfogadva',
@@ -105,6 +111,14 @@ type AllegroListing = {
     | null
 
   acceptedAt: string | null
+
+  /** Listing lifecycle metadata (soft-archive support). */
+  archivedAt: string | null
+  archiveReason: string | null
+
+  /** Confirmed remotely missing metadata (verified via upstream 404 + OfferNotFoundException). */
+  verifiedMissingAt: string | null
+  verifiedMissingReason: string | null
 }
 
 type PlatformResponse = {
@@ -819,6 +833,8 @@ function HomePage({
       | 'ACTIVE'
       | 'INACTIVE'
       | 'ENDED'
+      | 'ARCHIVED'
+      | 'CONFIRMED_MISSING'
     >('ALL')
 
   const [listingPageSize, setListingPageSize] =
@@ -844,6 +860,8 @@ function HomePage({
   const [syncingWholeListingId, setSyncingWholeListingId] =
     useState<string | null>(null)
 
+  const [archivingIds, setArchivingIds] = useState<string[]>([])
+  const [verifyingIds, setVerifyingIds] = useState<string[]>([])
 
   const [loading, setLoading] = useState(true)
 
@@ -1530,6 +1548,17 @@ function HomePage({
         ? 'ACTIVE'
         : 'INACTIVE'
 
+  const getListingLifecycleState = (
+    listing: AllegroListing,
+  ): 'ARCHIVED' | 'CONFIRMED_MISSING' | 'NORMAL' =>
+    getListingLifecycleStateUtil(listing)
+
+  const isListingConfirmedMissing = (listing: AllegroListing) =>
+    isListingConfirmedMissingUtil(listing)
+
+  const isMutationBlocked = (listing: AllegroListing) =>
+    isMutationBlockedUtil(listing)
+
   const hasUnsavedDesiredPrice = (
     listing: AllegroListing,
   ) => {
@@ -2030,7 +2059,6 @@ Elmented ezeket a Commerce Hubba?`,
       setBulkSyncing(true)
     }
 
-    let succeeded = 0
     let failed = 0
 
     const savedIds: string[] = []
@@ -2067,7 +2095,6 @@ Elmented ezeket a Commerce Hubba?`,
         }
 
         if (listingSucceeded) {
-          succeeded += 1
           savedIds.push(listing.id)
         } else {
           failed += 1
@@ -2671,8 +2698,34 @@ Elmented ezeket a Commerce Hubba?`,
         listing.publicationStatus === 'ENDED',
     ).length
 
+  const searchedArchivedListingsCount =
+    searchedAllegroListings.filter(
+      (listing) =>
+        getListingLifecycleState(listing) === 'ARCHIVED',
+    ).length
+
+  const searchedConfirmedMissingCount =
+    searchedAllegroListings.filter(
+      (listing) =>
+        getListingLifecycleState(listing) === 'CONFIRMED_MISSING',
+    ).length
+
+  const archivedListingsCount =
+    selectedListingIds.filter((id) => {
+      const listing = allegroListings.find((l) => l.id === id)
+      return listing ? isListingArchivedUtil(listing) : false
+    }).length
+
+  const verifiableListingsCount =
+    selectedListingIds.filter((id) => {
+      const listing = allegroListings.find((l) => l.id === id)
+      return listing ? !isMutationBlocked(listing) : false
+    }).length
+
   const filteredAllegroListings =
     searchedAllegroListings.filter((listing) => {
+      const lifecycle = getListingLifecycleState(listing)
+
       switch (listingFilter) {
         case 'DIFFERENT':
           return hasListingDifference(
@@ -2704,9 +2757,15 @@ Elmented ezeket a Commerce Hubba?`,
             listing.publicationStatus === 'ENDED'
           )
 
+        case 'ARCHIVED':
+          return lifecycle === 'ARCHIVED'
+
+        case 'CONFIRMED_MISSING':
+          return lifecycle === 'CONFIRMED_MISSING'
+
         case 'ALL':
         default:
-          return true
+          return lifecycle !== 'ARCHIVED'
       }
     })
   const listingPageCount =
@@ -3126,6 +3185,329 @@ ${changes.join('\n')}`,
       setSyncingWholeListingId(null)
     }
   }
+
+  const archiveListing = async (listingId: string) => {
+    const listing = allegroListings.find((l) => l.id === listingId)
+    if (!listing) return
+
+    const confirmed = window.confirm(
+      [
+        `Biztosan archiválni szeretnéd az ajánlatot?`,
+        '',
+        `SKU: ${listing.sku}`,
+        `Allegro Offer ID: ${listing.offerId}`,
+        '',
+        'Az archiválás csak a helyi listát archíválja.',
+        'Az Allegro ajánlatot nem törli vagy módosítja.',
+        'A történelmi rekordok megmaradnak.',
+        'Az archívált ajánlatok ki vannak zárva az operatív szinkronizálásból és a duplikált SKU-ellenőrzésből.',
+        '',
+        'Biztos vagy benne?',
+      ].join('\n'),
+    )
+
+    if (!confirmed) {
+      return
+    }
+
+    setArchivingIds((current) => [...current, listingId])
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/auth/allegro/archive-listing/${listingId}`,
+        { method: 'POST' },
+      )
+
+      const result = (await response.json()) as {
+        status: string
+        message?: string
+        listingId?: string
+        offerId?: string
+        archivedAt?: string | null
+        archiveReason?: string | null
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          result.message ??
+            `Az archiválás sikertelen (HTTP ${response.status}).`,
+        )
+      }
+
+      await reloadAllegroListings()
+
+      window.alert(
+        result.message ?? 'Az ajánlat sikeresen archíválva.',
+      )
+    } catch (error) {
+      console.error('Archive listing failed:', error)
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : 'Az archiválás sikertelen.',
+      )
+    } finally {
+      setArchivingIds((current) =>
+        current.filter((id) => id !== listingId),
+      )
+    }
+  }
+
+  const archiveSelectedListings = async () => {
+    const selectedListings = allegroListings.filter((listing) =>
+      selectedListingIds.includes(listing.id),
+    )
+
+    const eligible = selectedListings.filter(
+      (listing) => isListingConfirmedMissing(listing),
+    )
+
+    if (eligible.length === 0) {
+      window.alert(
+        'Nincs archíválásra jogosult kijelölt ajánlat. Csak hiányzó (confirmed missing) ajánlatok archíválhatók.',
+      )
+      return
+    }
+
+    const confirmed = window.confirm(
+      [
+        `${eligible.length} ajánlat van kijelölve archiválásra.`,
+        '',
+        'Minden ajánlat különösen ellenőrizve lesz a szerveren.',
+        'Az archiválás csak a helyi listákat archíválja.',
+        'Az Allegro ajánlatokat nem törli vagy módosítja.',
+        'A történelmi rekordok megmaradnak.',
+        '',
+        'Biztos vagy benne?',
+      ].join('\n'),
+    )
+
+    if (!confirmed) {
+      return
+    }
+
+    const results: Array<{ id: string; sku: string; ok: boolean; message: string }> = []
+    setArchivingIds(eligible.map((l) => l.id))
+
+    try {
+      for (const listing of eligible) {
+        try {
+          const response = await fetch(
+            `${API_BASE_URL}/auth/allegro/archive-listing/${listing.id}`,
+            { method: 'POST' },
+          )
+
+          const result = (await response.json()) as {
+            status: string
+            message?: string
+          }
+
+          if (!response.ok) {
+            results.push({
+              id: listing.id,
+              sku: listing.sku,
+              ok: false,
+              message: result.message ?? `HTTP ${response.status}`,
+            })
+            continue
+          }
+
+          results.push({
+            id: listing.id,
+            sku: listing.sku,
+            ok: true,
+            message: result.message ?? 'Archíválva',
+          })
+        } catch (error) {
+          results.push({
+            id: listing.id,
+            sku: listing.sku,
+            ok: false,
+            message:
+              error instanceof Error
+                ? error.message
+                : 'Ismeretlen hiba',
+          })
+        }
+      }
+      await reloadAllegroListings()
+
+      const succeeded = results.filter((r) => r.ok).length
+      const failed = results.filter((r) => !r.ok).length
+
+      window.alert(
+        failed === 0
+          ? `Minden ajánlat sikeresen archíválva (${succeeded} db).`
+          : `Archiválás kész: ${succeeded} sikeres, ${failed} sikertelen.`,
+      )
+    } finally {
+      setArchivingIds([])
+    }
+  }
+
+  const verifyMissingListing = async (listingId: string) => {
+    const listing = allegroListings.find((l) => l.id === listingId)
+    if (!listing) return
+
+    const confirmed = window.confirm(
+      [
+        `Biztosan ellenőrizni szeretnéd, hogy az ajánlat hiányzik az Allegrón?`,
+        '',
+        `SKU: ${listing.sku}`,
+        `Allegro Offer ID: ${listing.offerId}`,
+        '',
+        'A szerver friss upstream ellenőrzést végez (GET /sale/product-offers/{offerId}).',
+        'Csak HTTP 404 + OfferNotFoundException jelzi, hogy az ajánlat hiányzik.',
+        'Az ellenőrzés csak a helyi metaadatot módosítja.',
+        'Az Allegro ajánlatot nem törli vagy módosítja.',
+        'Nem történik automatikus archiválás.',
+        '',
+        'Biztos vagy benne?',
+      ].join('\n'),
+    )
+
+    if (!confirmed) {
+      return
+    }
+
+    setVerifyingIds((current) => [...current, listingId])
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/auth/allegro/verify-missing/${listingId}`,
+        { method: 'POST' },
+      )
+
+      const result = (await response.json()) as {
+        status: string
+        message?: string
+        listingId?: string
+        offerId?: string
+        verifiedMissingAt?: string | null
+        verifiedMissingReason?: string | null
+      }
+
+      if (!response.ok) {
+        throw new Error(
+          result.message ??
+            `Az ellenőrzés sikertelen (HTTP ${response.status}).`,
+        )
+      }
+
+      await reloadAllegroListings()
+
+      window.alert(
+        result.message ?? 'Az ajánlat állapota ellenőrizve.',
+      )
+    } catch (error) {
+      console.error('Verify missing listing failed:', error)
+
+      window.alert(
+        error instanceof Error
+          ? error.message
+          : 'Az ellenőrzés sikertelen.',
+      )
+    } finally {
+      setVerifyingIds((current) =>
+        current.filter((id) => id !== listingId),
+      )
+    }
+  }
+
+  const verifySelectedMissing = async () => {
+    const selectedListings = allegroListings.filter((listing) =>
+      selectedListingIds.includes(listing.id),
+    )
+
+    const eligible = selectedListings.filter(
+      (listing) => !isMutationBlocked(listing),
+    )
+
+    if (eligible.length === 0) {
+      window.alert(
+        'Nincs ellenőrizhető kijelölt ajánlat. Az archívált ajánlatok nem ellenőrizhetők hiányzóként.',
+      )
+      return
+    }
+
+    const confirmed = window.confirm(
+      [
+        `${eligible.length} ajánlat van kijelölve hiányzóként ellenőrzésre.`,
+        '',
+        'Minden ajánlat különösen ellenőrizve lesz a szerveren.',
+        'Csak HTTP 404 + OfferNotFoundException jelzi hiányzást.',
+        'Az ellenőrzés csak a helyi metaadatot módosítja.',
+        'Az Allegro ajánlatokat nem törli vagy módosítja.',
+        'Nem történik automatikus archiválás.',
+        '',
+        'Biztos vagy benne?',
+      ].join('\n'),
+    )
+
+    if (!confirmed) {
+      return
+    }
+
+    const results: Array<{ id: string; sku: string; ok: boolean; message: string }> = []
+    setVerifyingIds(eligible.map((l) => l.id))
+
+    try {
+      for (const listing of eligible) {
+        try {
+          const response = await fetch(
+            `${API_BASE_URL}/auth/allegro/verify-missing/${listing.id}`,
+            { method: 'POST' },
+          )
+
+          const result = (await response.json()) as {
+            status: string
+            message?: string
+          }
+
+          if (!response.ok) {
+            results.push({
+              id: listing.id,
+              sku: listing.sku,
+              ok: false,
+              message: result.message ?? `HTTP ${response.status}`,
+            })
+            continue
+          }
+
+          results.push({
+            id: listing.id,
+            sku: listing.sku,
+            ok: true,
+            message: result.message ?? 'Ellenőrizve',
+          })
+        } catch (error) {
+          results.push({
+            id: listing.id,
+            sku: listing.sku,
+            ok: false,
+            message:
+              error instanceof Error
+                ? error.message
+                : 'Ismeretlen hiba',
+          })
+        }
+      }
+      await reloadAllegroListings()
+
+      const succeeded = results.filter((r) => r.ok).length
+      const failed = results.filter((r) => !r.ok).length
+
+      window.alert(
+        failed === 0
+          ? `Minden ajánlat sikeresen ellenőrizve (${succeeded} db).`
+          : `Ellenőrzés kész: ${succeeded} sikeres, ${failed} sikertelen.`,
+      )
+    } finally {
+      setVerifyingIds([])
+    }
+  }
+
   const allegro = platforms.find(
     (platform) => platform.code === 'ALLEGRO',
   )
@@ -3366,6 +3748,36 @@ ${changes.join('\n')}`,
               >
                 Lejárt ({searchedEndedListingsCount})
               </button>
+
+              <button
+                className={
+                  listingFilter === 'ARCHIVED'
+                    ? 'listing-filter-chip active'
+                    : 'listing-filter-chip'
+                }
+                type="button"
+                onClick={() => {
+                  setListingFilter('ARCHIVED')
+                  setSelectedListingIds([])
+                }}
+              >
+                Archivált ({searchedArchivedListingsCount})
+              </button>
+
+              <button
+                className={
+                  listingFilter === 'CONFIRMED_MISSING'
+                    ? 'listing-filter-chip active'
+                    : 'listing-filter-chip'
+                }
+                type="button"
+                onClick={() => {
+                  setListingFilter('CONFIRMED_MISSING')
+                  setSelectedListingIds([])
+                }}
+              >
+                Hiányzó ({searchedConfirmedMissingCount})
+              </button>
             </div>
           </div>
 
@@ -3465,6 +3877,42 @@ ${changes.join('\n')}`,
                     : bulkSyncing
                       ? 'Szinkronizálás...'
                       : 'Kijelöltek szinkronizálása'}
+                </button>
+
+                <button
+                  className="bulk-sync-button"
+                  type="button"
+                  disabled={
+                    archivingIds.length > 0 ||
+                    archivedListingsCount === 0 ||
+                    bulkSyncing ||
+                    bulkSavingDesiredChanges ||
+                    bulkProgress !== null
+                  }
+                  onClick={() => void archiveSelectedListings()}
+                  title="Kijelölt hiányzó ajánlatok archiválása"
+                >
+                  {archivingIds.length > 0
+                    ? `Archiválás... (${archivingIds.length})`
+                    : `Kijelölt archiválása (${archivedListingsCount})`}
+                </button>
+
+                <button
+                  className="bulk-sync-button"
+                  type="button"
+                  disabled={
+                    verifyingIds.length > 0 ||
+                    verifiableListingsCount === 0 ||
+                    bulkSyncing ||
+                    bulkSavingDesiredChanges ||
+                    bulkProgress !== null
+                  }
+                  onClick={() => void verifySelectedMissing()}
+                  title="Kijelölt ajánlatok hiányzásának ellenőrzése"
+                >
+                  {verifyingIds.length > 0
+                    ? `Ellenőrzés... (${verifyingIds.length})`
+                    : `Hiányzás ellenőrzése (${verifiableListingsCount})`}
                 </button>
 
             </div>
@@ -3567,8 +4015,10 @@ ${changes.join('\n')}`,
                   <th>Készletkezelés</th>
                   <th>Eltérés</th>
                   <th>Státusz</th>
+                  <th>Életciklus</th>
                   <th>Utolsó szinkron</th>
                   <th>Szinkron</th>
+                  <th>Műveletek</th>
                 </tr>
               </thead>
 
@@ -3698,6 +4148,7 @@ ${changes.join('\n')}`,
                                   }),
                                 )
                               }
+                              disabled={isMutationBlocked(listing)}
                             />
 
                             <span>Ft</span>
@@ -3754,6 +4205,7 @@ ${changes.join('\n')}`,
                         <button
                           className="price-schedule-open-button"
                           type="button"
+                          disabled={isMutationBlocked(listing)}
                           onClick={() =>
                             openPriceScheduleDialog(listing)
                           }
@@ -4258,6 +4710,7 @@ ${changes.join('\n')}`,
                                   }),
                                 )
                               }
+                              disabled={isMutationBlocked(listing)}
                             />
 
                             <span>db</span>
@@ -4267,7 +4720,10 @@ ${changes.join('\n')}`,
                           <input
                             type="checkbox"
                             checked={listing.stockLocked ?? false}
-                            disabled={savingStockLockId === listing.id}
+                            disabled={
+                              savingStockLockId === listing.id ||
+                              isMutationBlocked(listing)
+                            }
                             onChange={(event) =>
                               void updateStockLock(
                                 listing,
@@ -4305,7 +4761,10 @@ ${changes.join('\n')}`,
                           <small>Automatikus szünet: {listing.stockPolicy?.ownership === 'AUTO_PAUSED' ? 'nyilvántartva' : 'ellenőrzés szükséges'} (a megfigyelt készletet nem módosítja)</small>
                         )}
                         {(mismatchPresentation(listing).hasDifference || listing.stockAutoPaused || needsInactivePublicationVerification(listing)) && (
-                          <button type="button" disabled={refreshingRemoteIds.length > 0}
+                          <button type="button" disabled={
+                            refreshingRemoteIds.length > 0 ||
+                            isMutationBlocked(listing)
+                          }
                             title="Csak az Allegro aktuális adatainak lekérdezése; kívánt értékeket nem küld."
                             onClick={() => { void refreshRemoteRows([listing.id], {
                               publicationOnly: !hasListingDifference(listing) && needsInactivePublicationVerification(listing),
@@ -4357,38 +4816,39 @@ ${changes.join('\n')}`,
                         </span>
 
                         <div className="desired-price-editor">
-                          <select
-                            className="price-input status-select"
-                            value={
-                              desiredStatusDrafts[
-                                listing.id
-                              ] ??
-                              (
-                                listing.desiredPublicationStatus ===
-                                  'ACTIVE' ||
-                                listing.desiredPublicationStatus ===
-                                  'INACTIVE'
-                                  ? listing.desiredPublicationStatus
-                                  : listing.publicationStatus ===
-                                        'ACTIVE' ||
-                                      listing.publicationStatus ===
-                                        'ACTIVATING'
-                                    ? 'ACTIVE'
-                                    : 'INACTIVE'
-                              )
-                            }
-                            onChange={(event) =>
-                              setDesiredStatusDrafts(
-                                (current) => ({
-                                  ...current,
-                                  [listing.id]:
-                                    event.target.value as
-                                      | 'ACTIVE'
-                                      | 'INACTIVE',
-                                }),
-                              )
-                            }
-                          >
+                            <select
+                              className="price-input status-select"
+                              value={
+                                desiredStatusDrafts[
+                                  listing.id
+                                ] ??
+                                (
+                                  listing.desiredPublicationStatus ===
+                                    'ACTIVE' ||
+                                  listing.desiredPublicationStatus ===
+                                    'INACTIVE'
+                                    ? listing.desiredPublicationStatus
+                                    : listing.publicationStatus ===
+                                          'ACTIVE' ||
+                                        listing.publicationStatus ===
+                                          'ACTIVATING'
+                                      ? 'ACTIVE'
+                                      : 'INACTIVE'
+                                )
+                              }
+                              onChange={(event) =>
+                                setDesiredStatusDrafts(
+                                  (current) => ({
+                                    ...current,
+                                    [listing.id]:
+                                      event.target.value as
+                                        | 'ACTIVE'
+                                        | 'INACTIVE',
+                                  }),
+                                )
+                              }
+                              disabled={isMutationBlocked(listing)}
+                            >
                             <option value="ACTIVE">
                               Aktív
                             </option>
@@ -4413,6 +4873,7 @@ ${changes.join('\n')}`,
                         className="row-sync-button"
                         type="button"
                         disabled={
+                          isMutationBlocked(listing) ||
                           !hasListingDifference(listing) ||
                           syncingWholeListingId ===
                             listing.id
@@ -4429,6 +4890,57 @@ ${changes.join('\n')}`,
                           : 'Szinkronizálás'}
                       </button>
                     </td>
+
+                    <td className="management-cell">
+                      <span
+                        className={`listing-lifecycle-badge lifecycle-${getListingLifecycleState(listing).toLowerCase()}`}
+                        title={
+                          getListingLifecycleState(listing) === 'ARCHIVED'
+                            ? `Archívált${listing.archiveReason ? ` (${listing.archiveReason})` : ''}`
+                            : getListingLifecycleState(listing) === 'CONFIRMED_MISSING'
+                              ? `Hiányzó az Allegrón${listing.verifiedMissingReason ? ` (${listing.verifiedMissingReason})` : ''}`
+                              : 'Normál'
+                        }
+                      >
+                        {getListingLifecycleState(listing) === 'ARCHIVED'
+                          ? 'ARCHÍVÁLT'
+                          : getListingLifecycleState(listing) === 'CONFIRMED_MISSING'
+                            ? 'HIÁNYZÓ'
+                            : 'NORMÁL'}
+                      </span>
+                    </td>
+
+                    <td className="row-actions-cell">
+                      {getListingLifecycleState(listing) === 'CONFIRMED_MISSING' && (
+                        <button
+                          className="row-archive-button"
+                          type="button"
+                          disabled={archivingIds.includes(listing.id)}
+                          onClick={() => void archiveListing(listing.id)}
+                          title="Ajánlat archiválása"
+                        >
+                          {archivingIds.includes(listing.id)
+                            ? 'Archiválás...'
+                            : 'Archiválás'}
+                        </button>
+                      )}
+                      {getListingLifecycleState(listing) === 'NORMAL' && (
+                        <button
+                          className="row-archive-button"
+                          type="button"
+                          disabled={verifyingIds.includes(listing.id)}
+                          onClick={() => void verifyMissingListing(listing.id)}
+                          title="Hiányzás ellenőrzése"
+                        >
+                          {verifyingIds.includes(listing.id)
+                            ? 'Ellenőrzés...'
+                            : 'Hiányzás ellenőrzése'}
+                        </button>
+                      )}
+                      {getListingLifecycleState(listing) === 'ARCHIVED' && (
+                        <span className="row-archive-readonly">Archívált</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
 
@@ -4436,7 +4948,7 @@ ${changes.join('\n')}`,
                   allegroListings.length === 0 && (
                     <tr>
                       <td
-                        colSpan={10}
+                        colSpan={12}
                         className="empty-state"
                       >
                         Nincs szinkronizált Allegro

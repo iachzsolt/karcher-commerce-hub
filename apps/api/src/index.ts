@@ -1147,6 +1147,18 @@ allegroCatalogApi.get('/listings', async (context) => {
 
         acceptedAt:
           listingAcceptedStates.acceptedAt,
+
+        archivedAt:
+          platformListings.archivedAt,
+
+        archiveReason:
+          platformListings.archiveReason,
+
+        verifiedMissingAt:
+          platformListings.verifiedMissingAt,
+
+        verifiedMissingReason:
+          platformListings.verifiedMissingReason,
       })
       .from(platformListings)
       .innerJoin(
@@ -1203,6 +1215,9 @@ allegroCatalogApi.get('/listings', async (context) => {
           eq(
             platformAccounts.active,
             true,
+          ),
+          isNull(
+            platformListings.archivedAt,
           ),
         ),
       )

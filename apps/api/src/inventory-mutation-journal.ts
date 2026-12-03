@@ -189,6 +189,19 @@ export type StockCommandReconciliationRow = {
   listingId: string
   /** Freshly observed remote stock for this listing (null = unknown). */
   remoteStock: number | null
+  /**
+   * When set, the listing is soft-archived. Archived listings are
+   * never reconciled: their historical command records are left
+   * untouched (no delete, no replay, no false SUCCESS).
+   */
+  archivedAt?: Date | null
+  /**
+   * When set and archivedAt is null, the listing is confirmed remotely
+   * missing. Such listings are never reconciled: their unresolved
+   * command records are left untouched (no confirmation, no replay).
+   */
+  verifiedMissingAt?: Date | null
+  verifiedMissingReason?: string | null
 }
 
 export type StockCommandReconciliationResult = {
@@ -259,11 +272,29 @@ export async function reconcileUnresolvedStockCommands(
 
     if (!isUnresolvedStockCommand(stored.newValue ?? '')) continue
 
-    unresolvedCount += 1
-
     const row = rowByListingId.get(stored.listingId)
 
     if (!row) continue
+
+    /*
+     * Archived listings must never be reconciled. Their unresolved
+     * command records are preserved verbatim: no confirmation, no
+     * replay, and they are not counted as unresolved.
+     *
+     * Verified-missing listings (archivedAt is null but verifiedMissingAt
+     * is set) are also skipped: the offer is confirmed gone, but the
+     * listing has not yet been archived. Their unresolved command records
+     * are left untouched (no confirmation, no replay) and they are not
+     * counted as unresolved.
+     */
+    if (row.archivedAt) continue
+    if (
+      row.verifiedMissingAt !== undefined &&
+      row.verifiedMissingAt !== null &&
+      row.archivedAt === null
+    ) continue
+
+    unresolvedCount += 1
 
     let metadata: Record<string, unknown> | null = null
 

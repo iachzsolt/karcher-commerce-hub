@@ -10,6 +10,7 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 
 export const productLineEnum = pgEnum('product_line', [
   'HG',
@@ -316,6 +317,18 @@ export const platformListings = pgTable(
     })
       .notNull()
       .defaultNow(),
+
+    archivedAt: timestamp('archived_at', {
+      withTimezone: true,
+    }),
+
+    archiveReason: text('archive_reason'),
+
+    verifiedMissingAt: timestamp('verified_missing_at', {
+      withTimezone: true,
+    }),
+
+    verifiedMissingReason: text('verified_missing_reason'),
   },
   (table) => [
     uniqueIndex('platform_listing_unique').on(
@@ -327,6 +340,10 @@ export const platformListings = pgTable(
     index('platform_listings_product_index').on(
       table.productId,
     ),
+
+    index('platform_listings_archived_index').on(
+      table.archivedAt,
+    ).where(sql`${table.archivedAt} IS NOT NULL`),
   ],
 )
 
