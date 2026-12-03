@@ -1267,6 +1267,8 @@ allegroCatalogApi.get('/listings', async (context) => {
     const pricePolicies = await loadAllegroPricePolicies(db, result.map(listing => listing.id))
     const duplicateCounts = new Map<string, number>()
     for (const listing of result) {
+      // Archived listings must not contribute to operational duplicate counts.
+      if (listing.archivedAt !== null) continue
       const key = `${listing.accountId}:${listing.marketplace}:${listing.sku}`
       duplicateCounts.set(key, (duplicateCounts.get(key) ?? 0) + 1)
     }
