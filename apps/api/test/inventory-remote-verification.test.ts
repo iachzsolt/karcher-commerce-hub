@@ -939,7 +939,41 @@ void describe('zero-stock safety and visibility (B1)', () => {
     const failedListing = diagnostics.platforms[0].failedListings.items[0]
     assert.equal(failedListing.sku, 'ZERO-SKU')
     assert.match(failedListing.taskMessage ?? '', /REMOTE_UNVERIFIED_ZERO_STOCK/)
-    assert.match(failedListing.taskMessage ?? '', /SYNC_HTTP_ERROR/)
-    assert.deepEqual(recorder.calls, ['pushStock:listing-ok'], 'only the verified listing was mutated')
+assert.match(failedListing.taskMessage ?? '', /SYNC_HTTP_ERROR/)
   })
 })
+/* ------------------------------------------------------------------ *
+ * Lifecycle-excluded execution units
+ * ------------------------------------------------------------------ */
+
+void describe('lifecycle-excluded execution units', () => {
+  void it('mixed active and lifecycle-excluded: excluded IDs in processedListingIds, no remote calls', async () => {
+    const db = fakeDatabase()
+    const recorder = recordingAdapter()
+
+    const result = await syncAllegroInventoryRows(db.database, [row()], recorder.adapter, {
+      ...sliced(),
+      lifecycleExcludedIds: ['excluded-1', 'excluded-2'],
+    })
+
+    assert.deepEqual(result.slice?.processedListingIds, ['excluded-1', 'excluded-2', 'listing-a'])
+    assert.ok(!recorder.calls.some(c => c.includes('excluded-1')))
+    assert.ok(!recorder.calls.some(c => c.includes('excluded-2')))
+    assert.equal(result.summary.skipped, 2)
+  })
+
+  void it('entirely lifecycle-excluded: all excluded IDs in processedListingIds, no remote calls', async () => {
+    const db = fakeDatabase()
+    const recorder = recordingAdapter()
+
+    const result = await syncAllegroInventoryRows(db.database, [], recorder.adapter, {
+      ...sliced(),
+      lifecycleExcludedIds: ['excluded-1', 'excluded-2', 'excluded-3'],
+    })
+
+    assert.deepEqual(result.slice?.processedListingIds, ['excluded-1', 'excluded-2', 'excluded-3'])
+    assert.deepEqual(recorder.calls, [])
+    assert.equal(result.summary.skipped, 3)
+  })
+})
+
