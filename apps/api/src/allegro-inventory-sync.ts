@@ -1128,12 +1128,11 @@ export async function syncAllegroInventoryRows(
     sliceWait?: (ms: number) => Promise<void>
     now?: () => number
     /*
-     * Listings whose remote state this request could not verify, with the
-     * reason. When present, these listings never get a new stock or
-     * publication mutation, and their cached remote state is not used to
-     * close journal commands. Absent means "no verification performed"
-     * (LEGACY behavior, unchanged).
+     * Lifecycle-excluded listing IDs (archived or confirmed-missing) that
+     * were removed from the operational scope. Reported as terminal skips
+     * so cursor advancement includes them. No mutations are performed.
      */
+    lifecycleExcludedIds?: string[]
     remoteUnverified?: ReadonlyMap<string, string>
     /*
      * Account and environment of the connected session. Required to
@@ -1266,6 +1265,18 @@ export async function syncAllegroInventoryRows(
     unresolved: stockReconciliation.unresolved,
     unverifiedRows: rows.length - reconcilableRows.length,
   })
+
+  // Report lifecycle-excluded IDs as terminal skips (no mutations).
+  const lifecycleExcludedIds = options?.lifecycleExcludedIds ?? []
+  for (const excludedId of lifecycleExcludedIds) {
+    skipped += 1
+    results.push({
+      sku: '',
+      listingId: excludedId,
+      action: 'SKIP',
+      status: 'LIFECYCLE_EXCLUDED',
+    })
+  }
 
   rowLoop: for (const row of rows) {
     if (row.archivedAt) {
