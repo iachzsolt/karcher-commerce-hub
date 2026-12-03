@@ -1376,6 +1376,58 @@ allegroAuth.post('/inventory-sync', async (context) => {
         )
       : refreshed.rows
 
+  // Compute lifecycle-excluded IDs (archived or confirmed-missing) that
+  // were removed from the operational scope. These are reported as
+  // terminal skips so cursor advancement includes them.
+  let lifecycleExcludedIds: string[] = []
+  if (requestedIds.size > 0) {
+    const resolvedIds = new Set(
+      rows.map((row) => row.listingId),
+    )
+    const missingListingIds = [...requestedIds].filter(
+      (listingId) => !resolvedIds.has(listingId),
+    )
+    if (missingListingIds.length > 0) {
+      const excludedRows = await db
+        .select({
+          id: platformListings.id,
+          archivedAt: platformListings.archivedAt,
+          verifiedMissingAt: platformListings.verifiedMissingAt,
+        })
+        .from(platformListings)
+        .where(
+          and(
+            inArray(platformListings.id, missingListingIds),
+            eq(platformListings.accountId, currentSession!.platformAccountId),
+            eq(platformListings.marketplace, 'allegro-hu'),
+          ),
+        )
+      lifecycleExcludedIds = excludedRows
+        .filter(
+          (r) =>
+            r.archivedAt !== null ||
+            r.verifiedMissingAt !== null,
+        )
+        .map((r) => r.id)
+
+      // Only error on genuinely unknown IDs
+      const genuinelyMissing = missingListingIds.filter(
+        (id) => !lifecycleExcludedIds.includes(id),
+      )
+      if (genuinelyMissing.length > 0) {
+        return context.json(
+          {
+            status: 'error',
+            message:
+              'One or more requested listings are outside the resolved inventory scope',
+            missingListingIds: genuinelyMissing,
+          },
+          409,
+        )
+      }
+    }
+  }
+
   if (rows.length > 100) {
     return context.json(
       {
@@ -1637,9 +1689,12 @@ allegroAuth.post('/inventory-sync', async (context) => {
         ...(sliceBudget
           ? { slice: sliceBudget }
           : {}),
-        ...(remoteUnverified
-          ? { remoteUnverified }
-          : {}),
+         ...(remoteUnverified
+           ? { remoteUnverified }
+           : {}),
+         ...(lifecycleExcludedIds.length > 0
+           ? { lifecycleExcludedIds }
+           : {}),
         // Scope for evidence-based auto-pause ownership confirmation.
         publicationOwnership: {
           accountId: currentSession!.platformAccountId,

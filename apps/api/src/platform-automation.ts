@@ -1,6 +1,7 @@
 import {
   and,
   eq,
+  isNull,
 } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import type { InventoryExecutionLease } from './inventory-execution-lease.js'
@@ -569,6 +570,8 @@ export async function buildInventoryRefreshCursor(
           eq(platformListings.accountId, setting.accountId),
           eq(platformListings.marketplace, 'allegro-hu'),
           eq(listingDesiredStates.autoStockSync, true),
+          isNull(platformListings.archivedAt),
+          isNull(platformListings.verifiedMissingAt),
         ),
       )
 
