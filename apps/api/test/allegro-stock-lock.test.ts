@@ -140,15 +140,12 @@ void test('schedule, refresh and reconcile paths do not write the stock lock', (
     readSource('allegro-auth.ts'),
   )
 
-  // Count boolean writes to stockLocked. The only automated write should be
-  // the import initialization (onConflictDoNothing). The manual restore
-  // endpoint explicitly resets stockLocked as a safety measure, which is
-  // an operator action, not automation.
+  // The single remaining boolean write is the insert-only
+  // import initialization (onConflictDoNothing).
   const booleanWrites = [
     ...authSource.matchAll(/stockLocked\s*:\s*(true|false)/g),
   ]
-  // Expect 2: 1 for import initialization + 1 for manual restore endpoint
-  assert.equal(booleanWrites.length, 2)
+  assert.equal(booleanWrites.length, 1)
 
   const syncSource = stripComments(
     readSource('allegro-inventory-sync.ts'),
