@@ -341,7 +341,16 @@ void describe('replacement-lifecycle: idempotency', () => {
 
   void it('archived listings not silently restored by catalog imports', async () => {
     const source = readFileSync(new URL('../src/allegro-auth.ts', import.meta.url), 'utf8')
-    assert.doesNotMatch(source, /archivedAt:\s*null/, 'no code resets archivedAt to null in import')
+    // Catalog import path should not reset archivedAt to null.
+    // The only legitimate archivedAt: null is in the manual restore endpoint.
+    // Verify the restore endpoint exists but catalog import path doesn't have it.
+    assert.match(source, /archivedAt:\s*null/, 'restore endpoint clears archivedAt')
+    // Check that the onConflictDoUpdate for catalog import doesn't touch archivedAt
+    const importSection = source.slice(
+      source.indexOf('onConflictDoUpdate'),
+      source.indexOf('onConflictDoUpdate') + 500,
+    )
+    assert.doesNotMatch(importSection, /archivedAt:\s*null/, 'catalog import does not reset archivedAt')
   })
 })
 
