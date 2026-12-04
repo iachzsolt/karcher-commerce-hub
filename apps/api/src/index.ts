@@ -6750,7 +6750,7 @@ try {
                 .update(listingCampaigns)
                 .set({
                   campaignStatus:
-                    'SUBMITTED',
+                    preparation.campaignStatus,
 
                   finishError:
                     errorText,
@@ -7408,7 +7408,7 @@ app.post(
                 .update(listingCampaigns)
                 .set({
                   campaignStatus:
-                    'SUBMITTED',
+                    preparation.campaignStatus,
 
                   finishError:
                     errorText,

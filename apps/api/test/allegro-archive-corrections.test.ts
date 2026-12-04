@@ -25,7 +25,7 @@ process.env.ALLEGRO_USER_AGENT = 'commerce-hub-test'
 process.env.ALLEGRO_TOKEN_ENCRYPTION_KEY = randomBytes(32).toString('base64')
 process.env.DATABASE_URL = 'postgresql://test:test@ep-test.neon.test/testdb'
 
-const { allegroAuth, restoreAllegroSession } = await import('../src/allegro-auth.ts')
+const { allegroAuth, restoreAllegroSession, submitOfferToAllegroCampaignWithLease, finishOfferAllegroCampaignWithLease } = await import('../src/allegro-auth.ts')
 const { encryptSecret } = await import('../src/token-crypto.ts')
 
 const ACCOUNT_ID = '11111111-1111-4111-8111-111111111111'
@@ -159,6 +159,21 @@ before(() => {
         if (behavior === 'NETWORK') throw new TypeError('fetch failed')
         const responseHeaders = behavior.retryAfter ? { 'Retry-After': behavior.retryAfter } : undefined
         return new Response(behavior.body ?? '{}', { status: behavior.status, headers: responseHeaders })
+      }
+
+      // Campaign badge endpoints
+      if (url.pathname === '/sale/badges' && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'app-123', process: { status: 'REQUESTED' } }), { status: 200 })
+      }
+
+      const finishMatch = /^\/sale\/badges\/offers\/([^/]+)\/campaigns\/([^/]+)$/.exec(url.pathname)
+      if (finishMatch && init?.method === 'PATCH') {
+        return new Response(JSON.stringify({ process: { status: 'FINISHED' } }), { status: 200 })
+      }
+
+      // Campaign applications list
+      if (url.pathname === '/sale/badge-applications') {
+        return new Response(JSON.stringify({ badgeApplications: [], count: 0, totalCount: 0 }), { status: 200 })
       }
     }
 
@@ -682,5 +697,324 @@ void describe('corrections: fresh upstream verification before archive', () => {
     assert.equal(body.archiveReason, 'MANUAL_ARCHIVE')
     assert.equal(state.allegroRequests.length, 0, 'no upstream call in manual mode')
     assert.equal(state.updates, 1)
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * Campaign wrapper: publication lease protection & lifecycle guards
+ * ------------------------------------------------------------------ */
+
+void describe('campaign wrapper: publication lease and lifecycle guards', () => {
+  const CAMPAIGN_ID = 'campaign-123'
+
+  void it('archived listing blocks campaign submission', async () => {
+    await restoreSession()
+    state.archivedAt = '2024-01-01T00:00:00.000Z'
+    state.archiveReason = 'MANUAL_ARCHIVE'
+
+    const result = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'DISCOUNT',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: 10,
+    })
+
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 409)
+    assert.equal((result.data as Record<string, unknown>).message, 'Listing is archived; campaign operations are not allowed')
+    assert.equal(state.allegroRequests.length, 0, 'no remote dispatch for archived listing')
+  })
+
+  void it('archived listing blocks campaign finish', async () => {
+    await restoreSession()
+    state.archivedAt = '2024-01-01T00:00:00.000Z'
+    state.archiveReason = 'OFFER_NOT_FOUND_CONFIRMED'
+
+    const result = await finishOfferAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+    })
+
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 409)
+    assert.equal((result.data as Record<string, unknown>).message, 'Listing is archived; campaign operations are not allowed')
+    assert.equal(state.allegroRequests.length, 0, 'no remote dispatch for archived listing')
+  })
+
+  void it('verified-missing listing blocks campaign submission', async () => {
+    await restoreSession()
+    state.verifiedMissingAt = '2024-01-01T00:00:00.000Z'
+    state.verifiedMissingReason = 'OFFER_NOT_FOUND_CONFIRMED'
+
+    const result = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'STANDARD',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: null,
+    })
+
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 409)
+    assert.equal((result.data as Record<string, unknown>).message, 'Listing is confirmed missing; campaign operations are not allowed')
+    assert.equal(state.allegroRequests.length, 0, 'no remote dispatch for verified-missing listing')
+  })
+
+  void it('verified-missing listing blocks campaign finish', async () => {
+    await restoreSession()
+    state.verifiedMissingAt = '2024-01-01T00:00:00.000Z'
+    state.verifiedMissingReason = 'OFFER_NOT_FOUND_CONFIRMED'
+
+    const result = await finishOfferAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+    })
+
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 409)
+    assert.equal((result.data as Record<string, unknown>).message, 'Listing is confirmed missing; campaign operations are not allowed')
+    assert.equal(state.allegroRequests.length, 0, 'no remote dispatch for verified-missing listing')
+  })
+
+  void it('fresh lifecycle read inside lease prevents dispatch after archive-state change', async () => {
+    await restoreSession()
+    // Initially normal (no archivedAt, no verifiedMissingAt)
+    state.archivedAt = null
+    state.verifiedMissingAt = null
+    state.detail.set(OFFER_ID, { status: 200, body: JSON.stringify({ id: OFFER_ID }) })
+
+    // Override fetch to simulate archive-state change between lease acquisition and dispatch
+    const origFetch = globalThis.fetch
+    let firstCall = true
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      // First DB select returns normal state
+      if (url.hostname.endsWith('.neon.test') && url.pathname === '/sql' && firstCall) {
+        firstCall = false
+        const body = JSON.parse(String(init?.body)) as { query: string; params: unknown[] }
+        if (/from "platform_listings"/.test(body.query)) {
+          // Return normal state on first call
+          return new Response(JSON.stringify(sqlResponse([[
+            LISTING_ID, OFFER_ID, ACCOUNT_ID, 'allegro-hu',
+            null, null, null, null,
+          ]])), { status: 200 })
+        }
+      }
+      // Simulate archive happening before dispatch (second DB select)
+      if (url.hostname.endsWith('.neon.test') && url.pathname === '/sql' && !firstCall) {
+        const body = JSON.parse(String(init?.body)) as { query: string; params: unknown[] }
+        if (/from "platform_listings"/.test(body.query)) {
+          return new Response(JSON.stringify(sqlResponse([[
+            LISTING_ID, OFFER_ID, ACCOUNT_ID, 'allegro-hu',
+            '2024-01-01T00:00:00.000Z', 'MANUAL_ARCHIVE', null, null,
+          ]])), { status: 200 })
+        }
+      }
+      // Block the actual Allegro dispatch
+      if (url.hostname === 'api.allegro.test' && url.pathname === '/sale/badges') {
+        return new Response(JSON.stringify({}), { status: 200 })
+      }
+      return origFetch(input, init)
+    }) as typeof fetch
+
+    const result = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'STANDARD',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: null,
+    })
+
+    // Should be blocked by the fresh read showing archived
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 409)
+    assert.equal((result.data as Record<string, unknown>).message, 'Listing is archived; campaign operations are not allowed')
+    assert.equal(state.allegroRequests.length, 0, 'no remote dispatch after archive-state change')
+
+    globalThis.fetch = origFetch
+  })
+
+  void it('busy publication lease prevents campaign submission dispatch', async () => {
+    await restoreSession()
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.hostname.endsWith('.neon.test') && url.pathname === '/sql') {
+        const body = JSON.parse(String(init?.body)) as { query: string; params: unknown[] }
+        if (/insert into "scheduler_leases"/.test(body.query)) {
+          return new Response(JSON.stringify({ fields: [], rows: [], command: 'INSERT', rowCount: 0 }), { status: 200 })
+        }
+      }
+      return origFetch(input, init)
+    }) as typeof fetch
+
+    const result = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'STANDARD',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: null,
+    })
+
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 409)
+    assert.equal(result.leaseBusy, true)
+    assert.equal((result.data as Record<string, unknown>).message, 'Campaign operation is busy; please retry')
+    assert.equal(state.allegroRequests.length, 0, 'no remote dispatch when lease busy')
+
+    globalThis.fetch = origFetch
+  })
+
+  void it('busy publication lease prevents campaign finish dispatch', async () => {
+    await restoreSession()
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.hostname.endsWith('.neon.test') && url.pathname === '/sql') {
+        const body = JSON.parse(String(init?.body)) as { query: string; params: unknown[] }
+        if (/insert into "scheduler_leases"/.test(body.query)) {
+          return new Response(JSON.stringify({ fields: [], rows: [], command: 'INSERT', rowCount: 0 }), { status: 200 })
+        }
+      }
+      return origFetch(input, init)
+    }) as typeof fetch
+
+    const result = await finishOfferAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+    })
+
+    assert.equal(result.ok, false)
+    assert.equal(result.status, 409)
+    assert.equal(result.leaseBusy, true)
+    assert.equal((result.data as Record<string, unknown>).message, 'Campaign operation is busy; please retry')
+    assert.equal(state.allegroRequests.length, 0, 'no remote dispatch when lease busy')
+
+    globalThis.fetch = origFetch
+  })
+
+  void it('normal eligible listing can dispatch campaign submission', async () => {
+    await restoreSession()
+    state.detail.set(OFFER_ID, { status: 200, body: JSON.stringify({ id: OFFER_ID }) })
+
+    const result = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'STANDARD',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: null,
+    })
+
+    assert.equal(result.ok, true)
+    assert.equal(state.allegroRequests.length, 1, 'exactly one remote dispatch')
+    assert.ok(state.allegroRequests[0].url.includes('/sale/badges'), 'calls campaign submission endpoint')
+  })
+
+  void it('normal eligible listing can dispatch campaign finish', async () => {
+    await restoreSession()
+    state.detail.set(OFFER_ID, { status: 200, body: JSON.stringify({ id: OFFER_ID }) })
+
+    const result = await finishOfferAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+    })
+
+    assert.equal(result.ok, true)
+    assert.equal(state.allegroRequests.length, 1, 'exactly one remote dispatch')
+    assert.ok(state.allegroRequests[0].url.includes('/sale/badges/offers/'), 'calls campaign finish endpoint')
+    assert.ok(state.allegroRequests[0].url.includes('/campaigns/'), 'includes campaign ID')
+  })
+
+  void it('busy-lease retry handling preserves valid campaign state', async () => {
+    await restoreSession()
+    let attempt = 0
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.hostname.endsWith('.neon.test') && url.pathname === '/sql') {
+        const body = JSON.parse(String(init?.body)) as { query: string; params: unknown[] }
+        if (/insert into "scheduler_leases"/.test(body.query)) {
+          attempt++
+          if (attempt <= 2) {
+            // First two attempts: lease busy
+            return new Response(JSON.stringify({ fields: [], rows: [], command: 'INSERT', rowCount: 0 }), { status: 200 })
+          }
+          // Third attempt: lease acquired successfully
+          const ownerId = body.params?.[1] ?? 'test-owner'
+          return new Response(JSON.stringify(sqlResponse([[ownerId]])), { status: 200 })
+        }
+        // Handle UPDATE (renew) and DELETE (release) for scheduler_leases on third attempt
+        if (attempt >= 3) {
+          if (/update "scheduler_leases"/.test(body.query)) {
+            const ownerId = body.params?.find((p: unknown) => typeof p === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p)) ?? 'test-owner'
+            return new Response(JSON.stringify(sqlResponse([[ownerId]])), { status: 200 })
+          }
+          if (/delete from "scheduler_leases"/.test(body.query)) {
+            return new Response(JSON.stringify(sqlResponse([])), { status: 200 })
+          }
+          // Handle SELECT from platform_listings with joins
+          if (/from "platform_listings"/.test(body.query) && /where/.test(body.query)) {
+            const isListingId = body.params.some(p => typeof p === 'string' && p === LISTING_ID)
+            if (isListingId) {
+              return new Response(JSON.stringify(sqlResponse([[
+                LISTING_ID, OFFER_ID, ACCOUNT_ID, 'allegro-hu',
+                null, null, null, null,
+              ]])), { status: 200 })
+            }
+          }
+        }
+      }
+      // Allow the actual dispatch on third attempt
+      if (url.hostname === 'api.allegro.test' && url.pathname === '/sale/badges') {
+        const headers = new Headers(init?.headers)
+        state.allegroRequests.push({ url: url.href, authorization: headers.get('Authorization') })
+        return new Response(JSON.stringify({ id: 'app-123', process: { status: 'REQUESTED' } }), { status: 200 })
+      }
+      return origFetch(input, init)
+    }) as typeof fetch
+
+    // First attempt - lease busy
+    const result1 = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'STANDARD',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: null,
+    })
+    assert.equal(result1.ok, false)
+    assert.equal(result1.leaseBusy, true)
+
+    // Second attempt - lease busy
+    const result2 = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'STANDARD',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: null,
+    })
+    assert.equal(result2.ok, false)
+    assert.equal(result2.leaseBusy, true)
+
+    // Third attempt - success
+    const result3 = await submitOfferToAllegroCampaignWithLease(LISTING_ID, {
+      campaignId: CAMPAIGN_ID,
+      offerId: OFFER_ID,
+      campaignType: 'STANDARD',
+      bargainPriceMinor: 100000,
+      currency: 'HUF',
+      campaignStock: null,
+    })
+    assert.equal(result3.ok, true)
+    assert.equal(state.allegroRequests.length, 1, 'only one successful dispatch after retries')
+
+    globalThis.fetch = origFetch
   })
 })

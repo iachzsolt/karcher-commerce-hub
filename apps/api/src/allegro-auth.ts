@@ -3077,7 +3077,9 @@ export async function submitOfferToAllegroCampaignWithLease(
         accountId: platformListings.accountId,
         marketplace: platformListings.marketplace,
         archivedAt: platformListings.archivedAt,
+        archiveReason: platformListings.archiveReason,
         verifiedMissingAt: platformListings.verifiedMissingAt,
+        verifiedMissingReason: platformListings.verifiedMissingReason,
       })
       .from(platformListings)
       .innerJoin(
@@ -3228,7 +3230,9 @@ export async function finishOfferAllegroCampaignWithLease(
         accountId: platformListings.accountId,
         marketplace: platformListings.marketplace,
         archivedAt: platformListings.archivedAt,
+        archiveReason: platformListings.archiveReason,
         verifiedMissingAt: platformListings.verifiedMissingAt,
+        verifiedMissingReason: platformListings.verifiedMissingReason,
       })
       .from(platformListings)
       .innerJoin(

@@ -4978,6 +4978,19 @@ ${changes.join('\n')}`,
                             : 'Archiválás'}
                         </button>
                       )}
+                      {getListingLifecycleState(listing) === 'NORMAL' && (
+                        <button
+                          className="row-verify-button"
+                          type="button"
+                          disabled={verifyingIds.includes(listing.id)}
+                          onClick={() => void verifyMissingListing(listing.id)}
+                          title="Hiányzás ellenőrzése"
+                        >
+                          {verifyingIds.includes(listing.id)
+                            ? 'Ellenőrzés...'
+                            : 'Hiányzás ellenőrzése'}
+                        </button>
+                      )}
                       {getListingLifecycleState(listing) === 'CONFIRMED_MISSING' && (
                         <button
                           className="row-archive-button"
