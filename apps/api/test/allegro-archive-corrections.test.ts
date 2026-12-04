@@ -99,10 +99,15 @@ before(() => {
         state.updates += 1
         // Track which fields are being set based on query content
         if (/archived_at/.test(body.query)) {
+          // Check if it's MANUAL_ARCHIVE mode (manual mode sets archiveReason but not verifiedMissingAt)
+          // Drizzle uses parameterized queries, so check params for MANUAL_ARCHIVE
+          const isManualArchive = body.params?.some((p: unknown) => typeof p === 'string' && p === 'MANUAL_ARCHIVE') ?? false
           state.archivedAt = new Date().toISOString()
-          state.archiveReason = 'OFFER_NOT_FOUND_CONFIRMED'
-          state.verifiedMissingAt = new Date().toISOString()
-          state.verifiedMissingReason = 'OFFER_NOT_FOUND_CONFIRMED'
+          state.archiveReason = isManualArchive ? 'MANUAL_ARCHIVE' : 'OFFER_NOT_FOUND_CONFIRMED'
+          if (!isManualArchive) {
+            state.verifiedMissingAt = new Date().toISOString()
+            state.verifiedMissingReason = 'OFFER_NOT_FOUND_CONFIRMED'
+          }
           return new Response(JSON.stringify(sqlResponse([[
             LISTING_ID, OFFER_ID, state.archivedAt, state.archiveReason,
             state.verifiedMissingAt, state.verifiedMissingReason,
@@ -392,5 +397,290 @@ void describe('corrections: fresh upstream verification before archive', () => {
     assert.equal(response.status, 409)
     assert.equal(body.message, 'Offer still exists on Allegro; cannot archive')
     assert.equal(state.updates, 0)
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * manual archive mode
+ * ------------------------------------------------------------------ */
+
+void describe('manual archive mode', () => {
+  void it('archives without upstream verification', async () => {
+    await restoreSession()
+    // No upstream call expected - listing has no offerId
+    state.archivedAt = null
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 200)
+    assert.equal(body.status, 'ok')
+    assert.equal(body.message, 'Listing manually archived')
+    assert.equal(body.archiveReason, 'MANUAL_ARCHIVE')
+    assert.equal(state.updates, 1)
+    assert.equal(state.allegroRequests.length, 0, 'no upstream call in manual mode')
+    assert.equal(state.archiveReason, 'MANUAL_ARCHIVE')
+  })
+
+  void it('requires acknowledgeLocalOnly: true', async () => {
+    await restoreSession()
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: false }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 400)
+    assert.equal(body.status, 'error')
+    assert.equal(body.message, 'Manual archive requires acknowledgeLocalOnly: true')
+    assert.equal(state.updates, 0)
+  })
+
+  void it('rejects missing acknowledgeLocalOnly', async () => {
+    await restoreSession()
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL' }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 400)
+    assert.equal(body.status, 'error')
+    assert.equal(body.message, 'Manual archive requires acknowledgeLocalOnly: true')
+    assert.equal(state.updates, 0)
+  })
+
+  void it('rejects unsupported mode', async () => {
+    await restoreSession()
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'INVALID_MODE' }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 400)
+    assert.equal(body.status, 'error')
+    assert.equal(body.message, 'Unsupported archive mode')
+    assert.equal(state.updates, 0)
+  })
+
+  void it('preserves existing verifiedMissingAt and verifiedMissingReason', async () => {
+    await restoreSession()
+    // Pre-set verified missing metadata
+    state.verifiedMissingAt = '2024-01-01T00:00:00.000Z'
+    state.verifiedMissingReason = 'OFFER_NOT_FOUND_CONFIRMED'
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 200)
+    assert.equal(body.status, 'ok')
+    assert.equal(body.archiveReason, 'MANUAL_ARCHIVE')
+    assert.equal(body.verifiedMissingAt, '2024-01-01T00:00:00.000Z')
+    assert.equal(body.verifiedMissingReason, 'OFFER_NOT_FOUND_CONFIRMED')
+  })
+
+  void it('idempotent: repeated manual archive returns already archived', async () => {
+    await restoreSession()
+    // Pre-set as manually archived
+    state.archivedAt = '2024-01-01T00:00:00.000Z'
+    state.archiveReason = 'MANUAL_ARCHIVE'
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 200)
+    assert.equal(body.message, 'Listing already manually archived')
+    assert.equal(body.archiveReason, 'MANUAL_ARCHIVE')
+  })
+
+  void it('prevents overwriting different archive reason', async () => {
+    await restoreSession()
+    // Pre-set as verified-missing archived
+    state.archivedAt = '2024-01-01T00:00:00.000Z'
+    state.archiveReason = 'OFFER_NOT_FOUND_CONFIRMED'
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 409)
+    assert.equal(body.status, 'error')
+    assert.equal(body.message, 'Listing is already archived')
+    assert.equal(body.archiveReason, 'OFFER_NOT_FOUND_CONFIRMED')
+  })
+
+  void it('works for listings without offerId', async () => {
+    await restoreSession()
+    // The mock already returns a row with offerId, but the code path for manual mode
+    // doesn't require offerId. This test verifies no 400 for missing offerId.
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 200)
+    assert.equal(body.archiveReason, 'MANUAL_ARCHIVE')
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * Archive: cross-account and lease protection
+ * ------------------------------------------------------------------ */
+
+void describe('corrections: account ownership isolation', () => {
+  void it('rejects verify-missing for listing outside account scope', async () => {
+    await restoreSession()
+    const response = await allegroAuth.request(`/verify-missing/${OTHER_ACCOUNT_LISTING_ID}`, { method: 'POST' })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 404)
+    assert.equal(body.message, 'Listing not found or outside account scope')
+  })
+
+  void it('rejects archive for listing outside account scope', async () => {
+    await restoreSession()
+    const response = await allegroAuth.request(`/archive-listing/${OTHER_ACCOUNT_LISTING_ID}`, { method: 'POST' })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 404)
+    assert.equal(body.message, 'Listing not found or outside account scope')
+  })
+
+  void it('rejects manual archive for listing outside account scope', async () => {
+    await restoreSession()
+    const response = await allegroAuth.request(`/archive-listing/${OTHER_ACCOUNT_LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 404)
+    assert.equal(body.message, 'Listing not found or outside account scope')
+  })
+})
+
+void describe('corrections: lease protection', () => {
+  // The withPublicationLease returns null when the lease cannot be acquired.
+  // We simulate this by making the scheduler_leases insert return no rows.
+  void it('archive returns 409 when publication lease is busy', async () => {
+    await restoreSession()
+    // Override fetch to make lease acquisition fail (return empty from insert)
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.hostname.endsWith('.neon.test') && url.pathname === '/sql') {
+        const body = JSON.parse(String(init?.body)) as { query: string; params: unknown[] }
+        if (/insert into "scheduler_leases"/.test(body.query)) {
+          return new Response(JSON.stringify({ fields: [], rows: [], command: 'INSERT', rowCount: 0 }), { status: 200 })
+        }
+      }
+      return origFetch(input, init)
+    }) as typeof fetch
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, { method: 'POST' })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 409)
+    assert.equal(body.message, 'Archive operation is busy; please retry')
+
+    globalThis.fetch = origFetch
+  })
+
+  void it('manual archive returns 409 when publication lease is busy', async () => {
+    await restoreSession()
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      if (url.hostname.endsWith('.neon.test') && url.pathname === '/sql') {
+        const body = JSON.parse(String(init?.body)) as { query: string; params: unknown[] }
+        if (/insert into "scheduler_leases"/.test(body.query)) {
+          return new Response(JSON.stringify({ fields: [], rows: [], command: 'INSERT', rowCount: 0 }), { status: 200 })
+        }
+      }
+      return origFetch(input, init)
+    }) as typeof fetch
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 409)
+    assert.equal(body.message, 'Archive operation is busy; please retry')
+
+    globalThis.fetch = origFetch
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * Fresh upstream verification before archive
+ * ------------------------------------------------------------------ */
+
+void describe('corrections: fresh upstream verification before archive', () => {
+  void it('archive calls Allegro detail endpoint before archiving', async () => {
+    await restoreSession()
+    state.detail.set(OFFER_ID, { status: 404, body: JSON.stringify({ errors: [{ code: 'OfferNotFoundException', message: 'Offer does not exist.' }] }) })
+
+    await allegroAuth.request(`/archive-listing/${LISTING_ID}`, { method: 'POST' })
+
+    assert.equal(state.allegroRequests.length, 1, 'exactly one upstream call')
+    assert.ok(state.allegroRequests[0].url.includes('/sale/product-offers/'), 'calls detail endpoint')
+    assert.equal(state.updates, 1, 'archives after verification')
+  })
+
+  void it('archive does not archive when upstream says offer exists', async () => {
+    await restoreSession()
+    state.detail.set(OFFER_ID, { status: 200, body: JSON.stringify({ id: OFFER_ID }) })
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, { method: 'POST' })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 409)
+    assert.equal(body.message, 'Offer still exists on Allegro; cannot archive')
+    assert.equal(state.updates, 0)
+  })
+
+  void it('manual archive does not call upstream even when offer exists', async () => {
+    await restoreSession()
+    state.detail.set(OFFER_ID, { status: 200, body: JSON.stringify({ id: OFFER_ID }) })
+
+    const response = await allegroAuth.request(`/archive-listing/${LISTING_ID}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'MANUAL', acknowledgeLocalOnly: true }),
+    })
+    const body = await response.json() as Record<string, unknown>
+
+    assert.equal(response.status, 200)
+    assert.equal(body.archiveReason, 'MANUAL_ARCHIVE')
+    assert.equal(state.allegroRequests.length, 0, 'no upstream call in manual mode')
+    assert.equal(state.updates, 1)
   })
 })

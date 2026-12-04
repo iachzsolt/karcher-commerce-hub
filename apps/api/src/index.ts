@@ -75,6 +75,7 @@ import { arukeresoPerformanceApi } from './arukereso-performance.js'
 import {
   allegroAuth,
   finishOfferAllegroCampaign,
+  finishOfferAllegroCampaignWithLease,
   getAllegroBadgeApplication,
   getAllegroBadgeApplicationsForOffer,
   getAllegroBadgeCampaigns,
@@ -83,6 +84,7 @@ import {
   refreshAllegroSessionIfNeeded,
   restoreAllegroSession,
   submitOfferToAllegroCampaign,
+  submitOfferToAllegroCampaignWithLease,
 } from './allegro-auth.js'
 import {
   accessAuthMiddleware,
@@ -3491,37 +3493,40 @@ async function submitCampaignListings(
       }> = []
 
       for (const listingId of listingIds) {
-        const [preparation] = await db
-          .select({
-            id: listingCampaigns.id,
+         const [preparation] = await db
+           .select({
+             id: listingCampaigns.id,
 
-            listingId:
-              listingCampaigns.listingId,
+             listingId:
+               listingCampaigns.listingId,
 
-            externalCampaignId:
-              listingCampaigns.externalCampaignId,
+             externalCampaignId:
+               listingCampaigns.externalCampaignId,
 
-            campaignType:
-              listingCampaigns.campaignType,
+             campaignType:
+               listingCampaigns.campaignType,
 
-            desiredPriceMinor:
-              listingCampaigns.desiredPriceMinor,
+             desiredPriceMinor:
+               listingCampaigns.desiredPriceMinor,
 
-            dedicatedStock:
-              listingCampaigns.dedicatedStock,
+             dedicatedStock:
+               listingCampaigns.dedicatedStock,
 
-            applicationStatus:
-              listingCampaigns.applicationStatus,
+             applicationStatus:
+               listingCampaigns.applicationStatus,
 
-            validFrom:
-              listingCampaigns.validFrom,
+             validFrom:
+               listingCampaigns.validFrom,
 
-            validTo:
-              listingCampaigns.validTo,
+             validTo:
+               listingCampaigns.validTo,
 
-            offerId:
-              platformListings.externalListingId,
-          })
+             offerId:
+               platformListings.externalListingId,
+
+             archivedAt:
+               platformListings.archivedAt,
+           })
           .from(listingCampaigns)
           .innerJoin(
             platformListings,
@@ -3550,6 +3555,18 @@ async function submitCampaignListings(
             status: 'FAILED',
             error:
               'Campaign preparation not found',
+          })
+
+          continue
+        }
+
+        // Archived listings must not participate in campaign operations.
+        if (preparation.archivedAt !== null) {
+          results.push({
+            listingId,
+            offerId: preparation.offerId,
+            status: 'FAILED',
+            error: 'Listing is archived; campaign operations are not allowed',
           })
 
           continue
@@ -3700,24 +3717,27 @@ async function submitCampaignListings(
 
         try {
           const submission =
-            await submitOfferToAllegroCampaign({
-              campaignId:
-                externalCampaignId,
+            await submitOfferToAllegroCampaignWithLease(
+              listingId,
+              {
+                campaignId:
+                  externalCampaignId,
 
-              offerId:
-                preparation.offerId,
+                offerId:
+                  preparation.offerId,
 
-              campaignType:
-                preparation.campaignType,
+                campaignType:
+                  preparation.campaignType,
 
-              bargainPriceMinor:
-                preparation.desiredPriceMinor,
+                bargainPriceMinor:
+                  preparation.desiredPriceMinor,
 
-              currency: 'HUF',
+                currency: 'HUF',
 
-              campaignStock:
-                preparation.dedicatedStock,
-            })
+                campaignStock:
+                  preparation.dedicatedStock,
+              },
+            )
 
           if (!submission.ok) {
             const errorText =
@@ -3727,6 +3747,43 @@ async function submitCampaignListings(
                 : JSON.stringify(
                     submission.data,
                   )
+
+            // Lease busy is a retryable conflict - don't mark as terminal failure
+            if (submission.leaseBusy) {
+              await db
+                .update(listingCampaigns)
+                .set({
+                  applicationStatus:
+                    'SCHEDULED',
+
+                  applicationError:
+                    errorText,
+
+                  retryAfter:
+                    new Date(
+                      Date.now() + 60 * 1000,
+                    ),
+
+                  updatedAt:
+                    new Date(),
+                })
+                .where(
+                  eq(
+                    listingCampaigns.id,
+                    preparation.id,
+                  ),
+                )
+
+              results.push({
+                listingId,
+                offerId:
+                  preparation.offerId,
+                status: 'RETRY',
+                error: errorText,
+              })
+
+              continue
+            }
 
             await db
               .update(listingCampaigns)
@@ -6405,41 +6462,44 @@ async function finishCampaignListings(
       }> = []
 
       for (const listingId of listingIds) {
-        const [preparation] = await db
-          .select({
-            id:
-              listingCampaigns.id,
+         const [preparation] = await db
+           .select({
+             id:
+               listingCampaigns.id,
 
-            listingId:
-              listingCampaigns.listingId,
+             listingId:
+               listingCampaigns.listingId,
 
-            externalCampaignId:
-              listingCampaigns.externalCampaignId,
+             externalCampaignId:
+               listingCampaigns.externalCampaignId,
 
-            externalApplicationId:
-              listingCampaigns.externalApplicationId,
+             externalApplicationId:
+               listingCampaigns.externalApplicationId,
 
-            applicationStatus:
-              listingCampaigns.applicationStatus,
+             applicationStatus:
+               listingCampaigns.applicationStatus,
 
-            campaignStatus:
-              listingCampaigns.campaignStatus,
+             campaignStatus:
+               listingCampaigns.campaignStatus,
 
-            validTo:
-              listingCampaigns.validTo,
+             validTo:
+               listingCampaigns.validTo,
 
-            finishOperationId:
-              listingCampaigns.finishOperationId,
+             finishOperationId:
+               listingCampaigns.finishOperationId,
 
-            finishRetryAfter:
-              listingCampaigns.finishRetryAfter,
+             finishRetryAfter:
+               listingCampaigns.finishRetryAfter,
 
-            finishRetryCount:
-              listingCampaigns.finishRetryCount,
+             finishRetryCount:
+               listingCampaigns.finishRetryCount,
 
-            offerId:
-              platformListings.externalListingId,
-          })
+             offerId:
+               platformListings.externalListingId,
+
+             archivedAt:
+               platformListings.archivedAt,
+           })
           .from(listingCampaigns)
           .innerJoin(
             platformListings,
@@ -6468,6 +6528,18 @@ async function finishCampaignListings(
             status: 'FAILED',
             error:
               'Campaign preparation not found',
+          })
+
+          continue
+        }
+
+        // Archived listings must not participate in campaign operations.
+        if (preparation.archivedAt !== null) {
+          results.push({
+            listingId,
+            offerId: preparation.offerId,
+            status: 'FAILED',
+            error: 'Listing is archived; campaign operations are not allowed',
           })
 
           continue
@@ -6623,9 +6695,10 @@ async function finishCampaignListings(
             ),
           )
 
-        try {
+try {
           const result =
-            await finishOfferAllegroCampaign(
+            await finishOfferAllegroCampaignWithLease(
+              listingId,
               {
                 campaignId:
                   preparation.externalCampaignId,
@@ -6671,6 +6744,47 @@ async function finishCampaignListings(
                     result.data,
                   )
 
+            // Lease busy is a retryable conflict - don't mark as terminal failure
+            if (result.leaseBusy) {
+              await db
+                .update(listingCampaigns)
+                .set({
+                  campaignStatus:
+                    'SUBMITTED',
+
+                  finishError:
+                    errorText,
+
+                  finishRetryCount:
+                    preparation.finishRetryCount,
+
+                  finishRetryAfter:
+                    new Date(
+                      Date.now() + 60 * 1000,
+                    ),
+
+                  lastSyncedAt:
+                    new Date(),
+
+                  updatedAt:
+                    new Date(),
+                })
+                .where(
+                  eq(
+                    listingCampaigns.id,
+                    preparation.id,
+                  ),
+                )
+
+              results.push({
+                listingId,
+                offerId: preparation.offerId,
+                status: 'RETRY',
+                error: errorText,
+              })
+              continue
+            }
+
             await db
               .update(listingCampaigns)
               .set({
@@ -6691,8 +6805,8 @@ async function finishCampaignListings(
                           [5, 15, 30, 60][
                             preparation.finishRetryCount
                           ] *
-                            60 *
-                            1000,
+                          60 *
+                          1000,
                       ),
 
                 lastSyncedAt:
@@ -7245,11 +7359,14 @@ app.post(
 
         try {
           const result =
-            await finishOfferAllegroCampaign({
-              campaignId:
-                externalCampaignId,
-              offerId: preparation.offerId,
-            })
+            await finishOfferAllegroCampaignWithLease(
+              listingId,
+              {
+                campaignId:
+                  externalCampaignId,
+                offerId: preparation.offerId,
+              },
+            )
 
           if (result.ok && result.alreadyFinished) {
             const finishedAt = new Date()
@@ -7284,6 +7401,47 @@ app.post(
               typeof result.data === 'string'
                 ? result.data
                 : JSON.stringify(result.data)
+
+            // Lease busy is a retryable conflict - don't mark as terminal failure
+            if (result.leaseBusy) {
+              await db
+                .update(listingCampaigns)
+                .set({
+                  campaignStatus:
+                    'SUBMITTED',
+
+                  finishError:
+                    errorText,
+
+                  finishRetryCount:
+                    preparation.finishRetryCount,
+
+                  finishRetryAfter:
+                    new Date(
+                      Date.now() + 60 * 1000,
+                    ),
+
+                  lastSyncedAt:
+                    new Date(),
+
+                  updatedAt:
+                    new Date(),
+                })
+                .where(
+                  eq(
+                    listingCampaigns.id,
+                    preparation.id,
+                  ),
+                )
+
+              results.push({
+                listingId,
+                offerId: preparation.offerId,
+                status: 'RETRY',
+                error: errorText,
+              })
+              continue
+            }
 
             await markFinishFailed(
               preparation.id,
