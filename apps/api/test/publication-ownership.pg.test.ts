@@ -701,14 +701,34 @@ void describe('ownership evidence and interruption recovery', () => {
     assert.equal((await readDesired(t.pg, s.listingId)).stock_auto_paused, false)
   })
 
-  void it('legacy auto-pause keeps its reactivation behavior without new privileges', async () => {
+  void it('legacy auto-pause with null intent source can be activated (null-safe SQL)', async () => {
+    // Regression test for Task 1: when publication_intent_source is NULL
+    // (legacy auto-paused rows), the not(...) guard must use is not distinct
+    // from so that null = 'AUTOMATIC' evaluates to false (not NULL).
     const s = await seedListing(t.pg, { desiredPublicationStatus: 'INACTIVE', stockAutoPaused: true, remotePublicationStatus: 'ENDED' })
-    const allegro = allegroFor(s, 'ENDED')
+    // Ensure publication_intent_source is explicitly NULL (legacy state)
+    await t.pg.query(`update listing_desired_states set publication_intent_source = null, publication_intent_id = null where listing_id = $1`, [s.listingId])
+    const rowBefore = await readDesired(t.pg, s.listingId)
+    assert.equal(rowBefore.publication_intent_source, null)
+    assert.equal(rowBefore.stock_auto_paused, true)
+
     const intent = await beginAutomaticActivateIntent(t.db, s.listingId, { desiredPublicationStatus: 'INACTIVE', publicationIntentId: null })
-    assert.ok(intent, 'legacy auto-paused listings may still be reactivated, as before')
-    const row = await readDesired(t.pg, s.listingId)
-    assert.equal(row.stock_auto_paused, true, 'auto-pause flag is not granted or changed by the intent')
-    assert.equal(allegro.puts.length, 0)
+    assert.ok(intent, 'legacy auto-paused listings with null intent source may still be reactivated')
+    const rowAfter = await readDesired(t.pg, s.listingId)
+    assert.equal(rowAfter.desired_publication_status, 'ACTIVE')
+    assert.equal(rowAfter.publication_intent_source, 'AUTOMATIC')
+    assert.equal(rowAfter.stock_auto_paused, true, 'auto-pause flag is not changed by the intent')
+  })
+
+  void it('pending automatic activation is preserved when intent source is AUTOMATIC', async () => {
+    // The not(...) guard must still reject when publication_intent_source = 'AUTOMATIC'
+    // and desired_publication_status = 'ACTIVE' (pending activation state).
+    const s = await seedListing(t.pg, { desiredPublicationStatus: 'INACTIVE', stockAutoPaused: true, remotePublicationStatus: 'ENDED' })
+    const first = await beginAutomaticActivateIntent(t.db, s.listingId, { desiredPublicationStatus: 'INACTIVE', publicationIntentId: null })
+    assert.ok(first)
+    // Second call with ACTIVE desired should keep the same intent (not create new)
+    const again = await beginAutomaticActivateIntent(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: first })
+    assert.equal(again, first, 'pending activation keeps its intent')
   })
 })
 

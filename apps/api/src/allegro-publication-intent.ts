@@ -169,7 +169,7 @@ export async function beginAutomaticActivateIntent(
         and d.desired_publication_status::text is not distinct from ${expected.desiredPublicationStatus}
         and d.publication_intent_id is not distinct from ${expected.publicationIntentId}::uuid
         and d.publication_intent_source is distinct from 'MANUAL'
-        and not (d.publication_intent_source = 'AUTOMATIC' and d.desired_publication_status = 'ACTIVE')
+        and not (d.publication_intent_source is not distinct from 'AUTOMATIC' and d.desired_publication_status is not distinct from 'ACTIVE')
       returning d.publication_intent_id::text as intent_id
     ),
     kept as (
