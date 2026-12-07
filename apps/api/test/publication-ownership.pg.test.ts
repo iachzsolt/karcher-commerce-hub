@@ -46,6 +46,7 @@ import {
 } from '../src/allegro-publication-operation.ts'
 import { lookupPublicationTask, publicationCommandDiagnostic, type PublicationTaskLookup } from '../src/allegro-publication-task.ts'
 import { applyAllegroDesiredStock, syncAllegroInventoryRows, type AllegroInventorySyncRow } from '../src/allegro-inventory-sync.ts'
+import { reconcileStaleAutoPauseForZeroStock } from '../src/allegro-stock-ownership.ts'
 import { createSliceBudget, INVENTORY_REFRESH_SLICE_DEFAULTS } from '../src/inventory-refresh-slice.ts'
 import { resolveDesiredStockUpdate } from '../src/allegro-stock-lock.ts'
 
@@ -919,5 +920,122 @@ void describe('safety review: guard trigger column semantics and rollback', () =
     const again = await beginAutomaticActivateIntent(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: first })
     assert.equal(again, first)
     assert.equal((await readDesired(t.pg, s.listingId)).publication_intent_id, first)
+  })
+})
+
+/* ------------------------------------------------------------------ *
+ * Stale auto-pause zero-stock recovery
+ * ------------------------------------------------------------------ */
+
+void describe('stale auto-pause zero-stock recovery', () => {
+  async function recoveryListing() {
+    return await seedListing(t.pg, {
+      stockAutoPaused: true,
+      desiredStock: 0,
+      desiredPublicationStatus: 'ACTIVE',
+      remotePublicationStatus: 'ACTIVE',
+    })
+  }
+
+  void it('successful recovery+END: clears the stale flag, records an AUTOMATIC END intent and confirms ownership', async () => {
+    const s = await recoveryListing()
+    const allegro = allegroFor(s)
+    const { result, outcome } = await runInventory(s, allegro, 0)
+
+    assert.equal(outcome.status, 'SUCCESS')
+    assert.equal(result.summary.autoPaused, 1)
+    const row = await readDesired(t.pg, s.listingId)
+    assert.equal(row.stock_auto_paused, true)
+    assert.equal(row.publication_intent_source, 'AUTOMATIC')
+    assert.equal(row.desired_publication_status, 'INACTIVE')
+    assert.equal(allegro.puts.length, 1)
+    assert.equal(allegro.puts[0].action, 'END')
+    assert.ok((await journal(t.pg, s.listingId)).some(event => event.event_type === 'OWNERSHIP' && event.new_value === 'true'))
+  })
+
+  void it('changed intent rejection: a mismatched expected intent is refused', async () => {
+    const s = await recoveryListing()
+    await t.pg.query(`update listing_desired_states set publication_intent_source = 'AUTOMATIC', publication_intent_id = '11111111-1111-4111-8111-111111111111', publication_intent_at = now() where listing_id = $1`, [s.listingId])
+    const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+    assert.equal(recovered, null)
+    const row = await readDesired(t.pg, s.listingId)
+    assert.equal(row.stock_auto_paused, true)
+    assert.equal(row.publication_intent_id, '11111111-1111-4111-8111-111111111111')
+  })
+
+  void it('stale observation rejection: a remote ACTIVE older than 15 minutes is refused', async () => {
+    const s = await recoveryListing()
+    await t.pg.query(`update listing_remote_states set updated_at = now() - interval '20 minutes' where listing_id = $1`, [s.listingId])
+    const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+    assert.equal(recovered, null)
+    assert.equal((await readDesired(t.pg, s.listingId)).stock_auto_paused, true)
+  })
+
+  void it('positive/NULL stock rejection: only a zero desired stock authorizes recovery', async () => {
+    for (const desiredStock of [7, null] as const) {
+      const s = await recoveryListing()
+      await t.pg.query(`update listing_desired_states set desired_stock = $2 where listing_id = $1`, [s.listingId, desiredStock])
+      const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+      assert.equal(recovered, null)
+      assert.equal((await readDesired(t.pg, s.listingId)).stock_auto_paused, true)
+    }
+  })
+
+  void it('manual intent rejection: a MANUAL intent is never overwritten', async () => {
+    const s = await recoveryListing()
+    await t.pg.query(`update listing_desired_states set publication_intent_source = 'MANUAL', publication_intent_id = '22222222-2222-4222-8222-222222222222', publication_intent_at = now() where listing_id = $1`, [s.listingId])
+    const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+    assert.equal(recovered, null)
+    const row = await readDesired(t.pg, s.listingId)
+    assert.equal(row.stock_auto_paused, true)
+    assert.equal(row.publication_intent_source, 'MANUAL')
+    assert.equal(row.publication_intent_id, '22222222-2222-4222-8222-222222222222')
+  })
+
+  void it('archived/verified-missing rejection: lifecycle-excluded listings are not recovered', async () => {
+    for (const column of ['archived_at', 'verified_missing_at'] as const) {
+      const s = await recoveryListing()
+      await t.pg.query(`update platform_listings set ${column} = now() where id = $1`, [s.listingId])
+      const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+      assert.equal(recovered, null)
+      assert.equal((await readDesired(t.pg, s.listingId)).stock_auto_paused, true)
+    }
+  })
+
+  void it('archived sibling allowed: an archived sibling does not block recovery', async () => {
+    const s = await recoveryListing()
+    const sibling = await seedListing(t.pg, { productId: s.productId, accountId: s.accountId })
+    await t.pg.query(`update platform_listings set archived_at = now() where id = $1`, [sibling.listingId])
+    const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+    assert.ok(recovered)
+    assert.equal((await readDesired(t.pg, s.listingId)).stock_auto_paused, false)
+  })
+
+  void it('genuine duplicate rejected: two non-archived siblings block recovery', async () => {
+    const s = await recoveryListing()
+    await seedListing(t.pg, { productId: s.productId, accountId: s.accountId })
+    const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+    assert.equal(recovered, null)
+    assert.equal((await readDesired(t.pg, s.listingId)).stock_auto_paused, true)
+  })
+
+  void it('unresolved command rejection: a pending publication command blocks recovery', async () => {
+    const s = await recoveryListing()
+    await recordPublicationAudit(t.db, target(s), { action: 'END', status: 'PENDING', commandId: '33333333-3333-4333-8333-333333333333' })
+    const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+    assert.equal(recovered, null)
+    assert.equal((await readDesired(t.pg, s.listingId)).stock_auto_paused, true)
+  })
+
+  void it('atomic audit insertion: a successful recovery inserts the OWNERSHIP audit in the same statement', async () => {
+    const s = await recoveryListing()
+    const recovered = await reconcileStaleAutoPauseForZeroStock(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null }, scope(s))
+    assert.ok(recovered)
+    const events = await journal(t.pg, s.listingId)
+    assert.ok(events.some(event => event.event_type === 'OWNERSHIP' && event.new_value === 'false' && event.metadata.reason === 'STALE_AUTO_PAUSE_RECOVERY_ZERO_STOCK'))
+    const row = await readDesired(t.pg, s.listingId)
+    assert.equal(row.stock_auto_paused, false)
+    assert.equal(row.publication_intent_source, 'AUTOMATIC')
+    assert.equal(row.publication_intent_id, recovered)
   })
 })
