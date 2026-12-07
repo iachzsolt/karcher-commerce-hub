@@ -1536,17 +1536,25 @@ export async function syncAllegroInventoryRows(
       }
 
       // Stale auto-pause recovery: listing is auto-paused but remotely ACTIVE
-      // with zero target stock. Clear the stale flag atomically so
-      // beginAutomaticEndIntent can proceed. Preserves manual intent, stock
-      // lock, disabled automation, duplicate SKU and unresolved-command guards.
+      // with zero target stock. Atomically clears the stale flag AND creates the
+      // automatic END intent in one SQL. Preserves manual intent, stock lock,
+      // disabled automation, duplicate SKU, lifecycle and unresolved-command guards.
+      let recoveryIntentId: string | null = null
       if (
         row.stockAutoPaused &&
         remoteActive &&
-        row.targetStock === 0
+        row.targetStock === 0 &&
+        ownershipScope
       ) {
-        const cleared = await reconcileStaleAutoPauseForZeroStock(database, row.listingId)
-        if (cleared) {
+        recoveryIntentId = await reconcileStaleAutoPauseForZeroStock(database, row.listingId, {
+          desiredPublicationStatus: row.desiredPublicationStatus,
+          publicationIntentId: row.publicationIntentId ?? null,
+        }, ownershipScope)
+        if (recoveryIntentId) {
           row.stockAutoPaused = false
+          row.desiredPublicationStatus = 'INACTIVE'
+          row.publicationIntentSource = 'AUTOMATIC'
+          row.publicationIntentId = recoveryIntentId
         } else {
           skipped += 1
           results.push({
@@ -1617,7 +1625,7 @@ export async function syncAllegroInventoryRows(
        * this decision was based on). A pending automatic END keeps its
        * intent id, so evidence of an earlier command stays bound to it.
        */
-      const endIntentId = await beginAutomaticEndIntent(database, row.listingId, {
+      const endIntentId = recoveryIntentId ?? await beginAutomaticEndIntent(database, row.listingId, {
         desiredPublicationStatus: row.desiredPublicationStatus,
         publicationIntentId: row.publicationIntentId ?? null,
       })

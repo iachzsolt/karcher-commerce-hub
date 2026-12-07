@@ -15,9 +15,9 @@ export async function readStockOwnershipSnapshot(database: Database, listingId: 
     // Preserve exact timestamp precision and all desired fields for the CAS.
     version: sql<string>`to_jsonb(${listingDesiredStates})::text`,
     duplicateOfferCount: sql<number>`(select count(*)::int from platform_listings siblings
-      where siblings.product_id=${platformListings.productId}
-      and siblings.account_id=${platformListings.accountId}
-      and siblings.marketplace=${platformListings.marketplace})`,
+      join platform_listings target on siblings.product_id=target.product_id
+      and siblings.account_id=target.account_id and siblings.marketplace=target.marketplace
+      where target.id=${platformListings.id} and siblings.archived_at is null)`,
   }).from(listingDesiredStates).innerJoin(platformListings, eq(platformListings.id, listingDesiredStates.listingId))
     .where(eq(listingDesiredStates.listingId, listingId)).limit(1)
   return row ?? null
@@ -102,33 +102,93 @@ export async function reconcileStockOwnership(
  *
  * Does NOT modify revertAutomaticEndIntent semantics.
  */
+/**
+ * Atomic recovery for stale auto-pause ownership when the verified remote offer
+ * is ACTIVE and the current inventory target is zero.
+ *
+ * Combines clearing the stale stock_auto_paused flag AND creating the automatic
+ * END intent in a single SQL statement, so there is no window where the flag
+ * is cleared but the END intent is not recorded.
+ *
+ * Guards:
+ *   - stock_auto_paused = true, desired = ACTIVE, desired_stock = 0 (NULL alone
+ *     does NOT authorize recovery)
+ *   - stock_locked = false, auto_stock_sync = true
+ *   - publication_intent_source ≠ MANUAL (manual decisions never overwritten)
+ *   - CAS on publication_intent_id and desired_publication_status (expected values)
+ *   - Fresh remote observation: listing_remote_states shows ACTIVE
+ *   - Lifecycle: archived_at IS NULL, verified_missing_at IS NULL
+ *   - Account/marketplace scope via platform_listings + platform_accounts
+ *   - No unresolved publication command (latest PUBLICATION_OPERATION is
+ *     SUCCESS, FAILED or CANCELLED_BEFORE_SEND)
+ *   - No duplicate SKU among non-archived siblings
+ *   - Inserts an OWNERSHIP audit event atomically
+ *
+ * Does NOT check for running inventory jobs: the current refresh must not
+ * block its own recovery.
+ *
+ * Does NOT modify revertAutomaticEndIntent or beginAutomaticEndIntent semantics.
+ */
 export async function reconcileStaleAutoPauseForZeroStock(
   database: Database,
   listingId: string,
-): Promise<boolean> {
+  expected: { desiredPublicationStatus: string | null; publicationIntentId: string | null },
+  scope: { accountId: string; environment: string },
+): Promise<string | null> {
   const result = await database.execute(sql`
-    update listing_desired_states d set
-      stock_auto_paused = false,
-      publication_intent_at = case when d.publication_intent_id is null then null
-        else greatest(clock_timestamp(), d.publication_intent_at + interval '1 microsecond') end
-    where d.listing_id = ${listingId}::uuid
-      and d.stock_auto_paused = true
-      and d.stock_locked = false
-      and d.auto_stock_sync = true
-      and d.desired_publication_status = 'ACTIVE'
-      and (d.desired_stock is null or d.desired_stock = 0)
-      and d.publication_intent_source is distinct from 'MANUAL'
-      and coalesce((
-        select e.new_value from allegro_change_events e
-        where e.listing_id = d.listing_id and e.event_type = 'PUBLICATION_OPERATION'
-        order by e.occurred_at desc, e.id desc
-        limit 1
-      ), 'SUCCESS') in ('SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND')
-      and (select count(*) from platform_listings siblings
-        join platform_listings target on siblings.product_id = target.product_id
-        and siblings.account_id = target.account_id
-        and siblings.marketplace = target.marketplace
-        where target.id = d.listing_id and siblings.archived_at is null) = 1
-    returning d.listing_id`)
-  return result.rows.length === 1
+    with recovered as (
+      update listing_desired_states d set
+        stock_auto_paused = false,
+        desired_publication_status = 'INACTIVE',
+        publication_intent_source = 'AUTOMATIC',
+        publication_intent_id = gen_random_uuid(),
+        publication_intent_at = now(),
+        updated_by = 'COMMERCE_HUB_INVENTORY',
+        updated_at = now()
+      from platform_listings pl
+      join platform_accounts pa on pa.id = pl.account_id
+      where d.listing_id = ${listingId}::uuid
+        and pl.id = d.listing_id
+        and pl.account_id = ${scope.accountId}::uuid
+        and pl.marketplace = 'allegro-hu'
+        and pa.environment = ${scope.environment}
+        and pl.archived_at is null
+        and pl.verified_missing_at is null
+        and d.stock_auto_paused = true
+        and d.stock_locked = false
+        and d.auto_stock_sync = true
+        and d.desired_publication_status = 'ACTIVE'
+        and d.desired_stock = 0
+        and d.publication_intent_source is distinct from 'MANUAL'
+        and d.desired_publication_status::text is not distinct from ${expected.desiredPublicationStatus}
+        and d.publication_intent_id is not distinct from ${expected.publicationIntentId}::uuid
+        and exists (
+          select 1 from listing_remote_states r
+          where r.listing_id = d.listing_id
+            and r.publication_status = 'ACTIVE'
+            and r.updated_at > now() - interval '15 minutes'
+        )
+        and coalesce((
+          select e.new_value from allegro_change_events e
+          where e.listing_id = d.listing_id and e.event_type = 'PUBLICATION_OPERATION'
+          order by e.occurred_at desc, e.id desc
+          limit 1
+        ), 'SUCCESS') in ('SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND')
+        and (select count(*) from platform_listings siblings
+          join platform_listings target on siblings.product_id = target.product_id
+          and siblings.account_id = target.account_id
+          and siblings.marketplace = target.marketplace
+          where target.id = d.listing_id and siblings.archived_at is null) = 1
+      returning d.publication_intent_id::text as intent_id, d.listing_id
+    ),
+    audit as (
+      insert into allegro_change_events (listing_id, event_type, source, old_value, new_value, metadata_json)
+      select listing_id, 'OWNERSHIP', 'ALLEGRO_REMOTE_RECONCILIATION', 'true', 'false',
+        ${JSON.stringify({ reason: 'STALE_AUTO_PAUSE_RECOVERY_ZERO_STOCK', recoveredAt: new Date().toISOString() })}
+      from recovered
+      returning id
+    )
+    select intent_id from recovered`)
+  const row = result.rows[0] as { intent_id?: string } | undefined
+  return row?.intent_id ?? null
 }
