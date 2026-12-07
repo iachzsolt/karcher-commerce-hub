@@ -22,6 +22,7 @@ import {
   extractFailedInventoryListingDiagnostic,
 } from './inventory-automation-diagnostics.js'
 import { observedStockMatches } from './allegro-stock-policy.js'
+import { reconcileStaleAutoPauseForZeroStock } from './allegro-stock-ownership.js'
 import {
   PENDING_RECONCILIATION_COOLDOWN_MS,
   compactBatchResults,
@@ -1532,6 +1533,30 @@ export async function syncAllegroInventoryRows(
         })
 
         continue
+      }
+
+      // Stale auto-pause recovery: listing is auto-paused but remotely ACTIVE
+      // with zero target stock. Clear the stale flag atomically so
+      // beginAutomaticEndIntent can proceed. Preserves manual intent, stock
+      // lock, disabled automation, duplicate SKU and unresolved-command guards.
+      if (
+        row.stockAutoPaused &&
+        remoteActive &&
+        row.targetStock === 0
+      ) {
+        const cleared = await reconcileStaleAutoPauseForZeroStock(database, row.listingId)
+        if (cleared) {
+          row.stockAutoPaused = false
+        } else {
+          skipped += 1
+          results.push({
+            sku: row.sku,
+            listingId: row.listingId,
+            action: 'SKIP',
+            status: 'PUBLICATION_INTENT_CHANGED',
+          })
+          continue
+        }
       }
 
       /*
