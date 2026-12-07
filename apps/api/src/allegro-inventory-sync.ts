@@ -1535,38 +1535,6 @@ export async function syncAllegroInventoryRows(
         continue
       }
 
-      // Stale auto-pause recovery: listing is auto-paused but remotely ACTIVE
-      // with zero target stock. Atomically clears the stale flag AND creates the
-      // automatic END intent in one SQL. Preserves manual intent, stock lock,
-      // disabled automation, duplicate SKU, lifecycle and unresolved-command guards.
-      let recoveryIntentId: string | null = null
-      if (
-        row.stockAutoPaused &&
-        remoteActive &&
-        row.targetStock === 0 &&
-        ownershipScope
-      ) {
-        recoveryIntentId = await reconcileStaleAutoPauseForZeroStock(database, row.listingId, {
-          desiredPublicationStatus: row.desiredPublicationStatus,
-          publicationIntentId: row.publicationIntentId ?? null,
-        }, ownershipScope)
-        if (recoveryIntentId) {
-          row.stockAutoPaused = false
-          row.desiredPublicationStatus = 'INACTIVE'
-          row.publicationIntentSource = 'AUTOMATIC'
-          row.publicationIntentId = recoveryIntentId
-        } else {
-          skipped += 1
-          results.push({
-            sku: row.sku,
-            listingId: row.listingId,
-            action: 'SKIP',
-            status: 'PUBLICATION_INTENT_CHANGED',
-          })
-          continue
-        }
-      }
-
       /*
        * Manuálisan vagy külsőleg leállított ajánlatot
        * nem veszünk át automatikusan.
@@ -1619,6 +1587,38 @@ export async function syncAllegroInventoryRows(
       }
 
       if (!(await reserveMutation())) break rowLoop
+
+      // Stale auto-pause recovery: listing is auto-paused but remotely ACTIVE
+      // with zero target stock. Atomically clears the stale flag AND creates the
+      // automatic END intent in one SQL. Preserves manual intent, stock lock,
+      // disabled automation, duplicate SKU, lifecycle and unresolved-command guards.
+      let recoveryIntentId: string | null = null
+      if (
+        row.stockAutoPaused &&
+        remoteActive &&
+        row.targetStock === 0 &&
+        ownershipScope
+      ) {
+        recoveryIntentId = await reconcileStaleAutoPauseForZeroStock(database, row.listingId, {
+          desiredPublicationStatus: row.desiredPublicationStatus,
+          publicationIntentId: row.publicationIntentId ?? null,
+        }, ownershipScope)
+        if (recoveryIntentId) {
+          row.stockAutoPaused = false
+          row.desiredPublicationStatus = 'INACTIVE'
+          row.publicationIntentSource = 'AUTOMATIC'
+          row.publicationIntentId = recoveryIntentId
+        } else {
+          skipped += 1
+          results.push({
+            sku: row.sku,
+            listingId: row.listingId,
+            action: 'SKIP',
+            status: 'PUBLICATION_INTENT_CHANGED',
+          })
+          continue
+        }
+      }
 
       /*
        * Durable AUTOMATIC END intent before any command (CAS on the state

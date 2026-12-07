@@ -82,30 +82,6 @@ export async function reconcileStockOwnership(
  * Atomic recovery for stale auto-pause ownership when the verified remote offer
  * is ACTIVE and the current inventory target is zero.
  *
- * A listing that was auto-paused (stock_auto_paused = true) but later reactivated
- * remotely (publication_status = ACTIVE) without clearing the flag is "stale".
- * When source stock subsequently drops to zero, beginAutomaticEndIntent (which
- * requires stock_auto_paused = false) fails with PUBLICATION_INTENT_CHANGED.
- *
- * This function clears the stale flag atomically so the END path can proceed.
- * Guards preserved:
- *   - stock_auto_paused = true, desired = ACTIVE, desired_stock = 0 (or NULL)
- *   - stock_locked = false, auto_stock_sync = true
- *   - publication_intent_source ≠ MANUAL (manual decisions never overwritten)
- *   - no unresolved publication command (latest PUBLICATION_OPERATION is
- *     SUCCESS, FAILED or CANCELLED_BEFORE_SEND)
- *   - no duplicate SKU among non-archived siblings
- *   - CAS on the full desired-state row (snapshot version)
- *
- * Intentionally does NOT check for running inventory jobs: the current refresh
- * must not block its own recovery.
- *
- * Does NOT modify revertAutomaticEndIntent semantics.
- */
-/**
- * Atomic recovery for stale auto-pause ownership when the verified remote offer
- * is ACTIVE and the current inventory target is zero.
- *
  * Combines clearing the stale stock_auto_paused flag AND creating the automatic
  * END intent in a single SQL statement, so there is no window where the flag
  * is cleared but the END intent is not recorded.
