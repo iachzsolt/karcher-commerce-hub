@@ -702,18 +702,24 @@ void describe('ownership evidence and interruption recovery', () => {
   })
 
   void it('legacy auto-pause with null intent source can be activated (null-safe SQL)', async () => {
-    // Regression test for Task 1: when publication_intent_source is NULL
-    // (legacy auto-paused rows), the not(...) guard must use is not distinct
-    // from so that null = 'AUTOMATIC' evaluates to false (not NULL).
-    const s = await seedListing(t.pg, { desiredPublicationStatus: 'INACTIVE', stockAutoPaused: true, remotePublicationStatus: 'ENDED' })
-    // Ensure publication_intent_source is explicitly NULL (legacy state)
+    // Regression test for K2 defect: desiredPublicationStatus = ACTIVE,
+    // stockAutoPaused = true, publicationIntentSource = NULL,
+    // publicationIntentId = NULL, remotePublicationStatus = ENDED.
+    // Original SQL (using =) fails: NULL = 'AUTOMATIC' evaluates to NULL,
+    // making the not(...) guard NULL, excluding the row.
+    // Corrected SQL (using IS NOT DISTINCT FROM) passes: NULL IS NOT DISTINCT FROM
+    // 'AUTOMATIC' evaluates to FALSE, so the guard passes.
+    const s = await seedListing(t.pg, { desiredPublicationStatus: 'ACTIVE', stockAutoPaused: true, remotePublicationStatus: 'ENDED' })
+    // Ensure publication_intent_source and publication_intent_id are explicitly NULL (legacy state)
     await t.pg.query(`update listing_desired_states set publication_intent_source = null, publication_intent_id = null where listing_id = $1`, [s.listingId])
     const rowBefore = await readDesired(t.pg, s.listingId)
+    assert.equal(rowBefore.desired_publication_status, 'ACTIVE')
     assert.equal(rowBefore.publication_intent_source, null)
+    assert.equal(rowBefore.publication_intent_id, null)
     assert.equal(rowBefore.stock_auto_paused, true)
 
-    const intent = await beginAutomaticActivateIntent(t.db, s.listingId, { desiredPublicationStatus: 'INACTIVE', publicationIntentId: null })
-    assert.ok(intent, 'legacy auto-paused listings with null intent source may still be reactivated')
+    const intent = await beginAutomaticActivateIntent(t.db, s.listingId, { desiredPublicationStatus: 'ACTIVE', publicationIntentId: null })
+    assert.ok(intent, 'K2 defect: legacy auto-paused listing with null intent source must be reactivatable')
     const rowAfter = await readDesired(t.pg, s.listingId)
     assert.equal(rowAfter.desired_publication_status, 'ACTIVE')
     assert.equal(rowAfter.publication_intent_source, 'AUTOMATIC')
