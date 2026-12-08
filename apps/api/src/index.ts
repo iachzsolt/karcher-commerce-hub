@@ -36,6 +36,7 @@ import {
   isNotNull,
   isNull,
   lt,
+  gt,
   lte,
   like,
   min,
@@ -9685,19 +9686,135 @@ export async function runMinuteScheduler() {
  * lease still decides which executor is allowed to mutate, so a
  * frontend `/advance` and this tick can never both run.
  */
+/**
+ * Run the inventory refresh resume scheduler with early lease release.
+ *
+ * Unlike runWithSchedulerLease (used by all other schedulers), this
+ * releases the lease immediately after successful completion so the
+ * next resume tick can acquire it without waiting for the 5-minute TTL.
+ *
+ * The release is conditional on ownerId: a stale executor can never
+ * release a newer owner's lease. If the job throws, times out, or
+ * loses ownership, the lease persists until its 5-minute TTL expires
+ * (crash-recovery safety net).
+ */
 export async function runInventoryRefreshResumeScheduler() {
-  await runWithSchedulerLease(
-    'inventory-refresh-resume',
-    5 * 60 * 1000,
-    async () => {
-      // Reached only after the scheduler lease was acquired.
-      logDiagnostic('resume.scheduler-lease', 'info', {
-        lease: 'inventory-refresh-resume',
-        checkpoint: 'acquired',
-      })
-      await resumeInventoryRefreshSchedulerTick()
-    },
+  if (!db) {
+    console.warn(
+      'Skipping inventory-refresh-resume: database is not configured',
+    )
+    return
+  }
+
+  const ownerId = randomUUID()
+  const now = new Date()
+  const lockedUntil = new Date(
+    now.getTime() + 5 * 60 * 1000,
   )
+
+  let acquired:
+    | Array<{ ownerId: string }>
+    | null = null
+
+  try {
+    acquired = await db
+      .insert(schedulerLeases)
+      .values({
+        name: 'inventory-refresh-resume',
+        ownerId,
+        lockedUntil,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: schedulerLeases.name,
+        set: {
+          ownerId,
+          lockedUntil,
+          updatedAt: now,
+        },
+        setWhere: lte(
+          schedulerLeases.lockedUntil,
+          now,
+        ),
+      })
+      .returning({
+        ownerId: schedulerLeases.ownerId,
+      })
+  } catch (error) {
+    console.error(
+      'Skipping inventory-refresh-resume: scheduler lease acquisition failed',
+      error,
+    )
+    return
+  }
+
+  if (acquired[0]?.ownerId !== ownerId) {
+    console.log(
+      'Skipping inventory-refresh-resume: scheduler lease is held',
+    )
+    return
+  }
+
+  let jobError: unknown = null
+  try {
+    logDiagnostic('resume.scheduler-lease', 'info', {
+      lease: 'inventory-refresh-resume',
+      checkpoint: 'acquired',
+    })
+    await resumeInventoryRefreshSchedulerTick()
+  } catch (error) {
+    jobError = error
+    console.error(
+      'Inventory refresh resume scheduler failed:',
+      error,
+    )
+  } finally {
+    // Release the lease only if we still own it. A stale executor
+    // must never release a newer owner's lease. On failure the lease
+    // persists until its 5-minute TTL for crash recovery.
+    if (jobError === null) {
+      try {
+        const released = await db
+          .update(schedulerLeases)
+          .set({
+            lockedUntil: new Date(
+              Date.now() - 1,
+            ),
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(schedulerLeases.name, 'inventory-refresh-resume'),
+              eq(schedulerLeases.ownerId, ownerId),
+              gt(schedulerLeases.lockedUntil, new Date()),
+            ),
+          )
+          .returning({
+            ownerId: schedulerLeases.ownerId,
+          })
+
+        if (released.length === 0) {
+          console.log(
+            'Inventory refresh resume lease release skipped: ownership changed',
+          )
+        } else {
+          logDiagnostic('resume.scheduler-lease', 'info', {
+            lease: 'inventory-refresh-resume',
+            checkpoint: 'released',
+          })
+        }
+      } catch (releaseError) {
+        console.error(
+          'Inventory refresh resume lease release failed:',
+          releaseError,
+        )
+      }
+    }
+  }
+
+  if (jobError !== null) {
+    throw jobError
+  }
 }
 
 export async function runScheduledArukeresoSourceFeedRefresh(
