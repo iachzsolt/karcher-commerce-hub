@@ -36,7 +36,6 @@ import {
   isNotNull,
   isNull,
   lt,
-  gt,
   lte,
   like,
   min,
@@ -9775,18 +9774,11 @@ export async function runInventoryRefreshResumeScheduler() {
     if (jobError === null) {
       try {
         const released = await db
-          .update(schedulerLeases)
-          .set({
-            lockedUntil: new Date(
-              Date.now() - 1,
-            ),
-            updatedAt: new Date(),
-          })
+          .delete(schedulerLeases)
           .where(
             and(
               eq(schedulerLeases.name, 'inventory-refresh-resume'),
               eq(schedulerLeases.ownerId, ownerId),
-              gt(schedulerLeases.lockedUntil, new Date()),
             ),
           )
           .returning({
