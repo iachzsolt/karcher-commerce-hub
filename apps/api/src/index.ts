@@ -43,6 +43,7 @@ import {
   or,
   sql,
 } from 'drizzle-orm'
+import { releaseInventoryResumeSchedulerLease } from './inventory-resume-lease.js'
 import { Hono } from 'hono'
 import { parseHistorySinceParam } from './history-range.js'
 import { resolveDiscardStock } from './allegro-discard.js'
@@ -9685,6 +9686,7 @@ export async function runMinuteScheduler() {
  * lease still decides which executor is allowed to mutate, so a
  * frontend `/advance` and this tick can never both run.
  */
+
 /**
  * Run the inventory refresh resume scheduler with early lease release.
  *
@@ -9773,19 +9775,12 @@ export async function runInventoryRefreshResumeScheduler() {
     // persists until its 5-minute TTL for crash recovery.
     if (jobError === null) {
       try {
-        const released = await db
-          .delete(schedulerLeases)
-          .where(
-            and(
-              eq(schedulerLeases.name, 'inventory-refresh-resume'),
-              eq(schedulerLeases.ownerId, ownerId),
-            ),
-          )
-          .returning({
-            ownerId: schedulerLeases.ownerId,
-          })
+        const deletedCount = await releaseInventoryResumeSchedulerLease(
+          db,
+          ownerId,
+        )
 
-        if (released.length === 0) {
+        if (deletedCount === 0) {
           console.log(
             'Inventory refresh resume lease release skipped: ownership changed',
           )
