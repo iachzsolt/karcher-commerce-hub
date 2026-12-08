@@ -240,7 +240,19 @@ async function registerDataConnectionSchedulerCrons() {
 // Keep top-level registration awaited: schedules remain database-authoritative.
 // This SELECT still wakes Neon on a cold start; static scheduling requires an
 // explicit, deployment-managed schedule source before it can safely replace it.
-await registerDataConnectionSchedulerCrons()
+const dataConnectionSchedulesEnabled =
+  process.env.COMMERCE_HUB_DATA_CONNECTION_SCHEDULES_ENABLED
+    ?.trim()
+    .toLowerCase()
+
+if (dataConnectionSchedulesEnabled === 'false') {
+  console.info(
+    'Data connection schedules explicitly disabled; using fallback daily scheduler',
+  )
+  registerFallbackDailyScheduler()
+} else {
+  await registerDataConnectionSchedulerCrons()
+}
 
 // Deno Deploy discovers Deno.cron jobs only when they are
 // registered at module top level, so this loop is intentionally
