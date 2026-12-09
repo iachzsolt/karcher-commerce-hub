@@ -1,5 +1,4 @@
 import DataConnectionSchedulePanel from './DataConnectionSchedulePanel'
-import ManualInventoryRefreshPanel from './ManualInventoryRefreshPanel'
 import {
   useCallback,
   useEffect,
@@ -1567,7 +1566,7 @@ function DataConnectionsSettings() {
         </div>
       </div>
 
-      <ManualInventoryRefreshPanel />
+      {/* combined refresh relocated to Allegro section */}
 
       {message && (
         <div className="connection-message connection-message-success">

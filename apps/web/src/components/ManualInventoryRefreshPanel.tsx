@@ -335,9 +335,9 @@ function ManualInventoryRefreshPanel() {
             void handleFullRefresh(selectedConnectionId)
           }}
         >
-          {fullRefreshBusy
-            ? 'Teljes készletfrissítés…'
-            : 'Teljes készletfrissítés – Allegro készlet frissítésével (átmeneti)'}
+            {fullRefreshBusy
+              ? 'Indítás...'
+              : 'Készletbeolvasás és Allegro-frissítés (átmeneti)'}
         </button>
 
         {fullRefreshRun && (
