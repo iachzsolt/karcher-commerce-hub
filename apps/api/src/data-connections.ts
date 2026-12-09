@@ -30,7 +30,10 @@ import {
 } from 'drizzle-orm'
 import { JWT } from 'google-auth-library'
 import { Hono } from 'hono'
+import { getCommerceHubUser } from './access-auth.js'
 import { runInventoryRefreshAutomations, buildInventoryRefreshCursor, runInventoryRefreshSlice } from './platform-automation.js'
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 import {
   parseInventoryAutomationDiagnostics,
 } from './inventory-automation-diagnostics.js'
@@ -54,6 +57,7 @@ import {
   type InventoryRefreshRunRow,
   type ResumableInventoryRefresh,
 } from './inventory-refresh-resume.js'
+import { loadLatestValidInventorySnapshot, type InventorySnapshot } from './inventory-snapshot.js'
 
 export type RelatedImportChild<TStartedAt = Date> = {
   connectionId: string
@@ -1614,6 +1618,100 @@ function runStateFromRow(row: {
 }
 
 /**
+ * Begin a manual Allegro-only inventory synchronization.
+ *
+ * Uses the latest valid inventory snapshot (from Google Sheets import)
+ * and runs only the Allegro automation slices. No import, no catalog hook,
+ * no feed generation.
+ */
+export async function beginAllegroOnlyInventorySync(input: {
+  connectionId: string
+  runId?: string
+  trigger?: InventoryRefreshTrigger
+}) {
+  const trigger = input.trigger ?? 'MANUAL'
+  const database = requireDatabase()
+  const [connection] = await database.select().from(dataConnections).where(eq(dataConnections.id, input.connectionId)).limit(1)
+  if (!connection) throw new InventoryRefreshError('Inventory connection not found', 404)
+  if (connection.purpose !== 'INVENTORY' || !connection.isActive) throw new InventoryRefreshError('An active INVENTORY connection is required', 409)
+
+  // Validate that a valid inventory snapshot exists
+  await loadLatestValidInventorySnapshot(database, input.connectionId)
+
+  const runId = input.runId ?? randomUUID()
+
+  return coordinateInventoryRefresh({
+    trigger,
+    existing: () => getInventoryRefreshRun(input.connectionId, runId),
+    withLease: action => withRenewingSchedulerLease({
+      ...inventoryRefreshLeaseOptions(database, input.connectionId),
+      action,
+    }),
+    recoverOrphanedRun: async () => { await recoverOrphanedInventoryRuns(database, input.connectionId) },
+    recentRun: () => recentRunningInventoryRun(database, input.connectionId),
+    execute: async (lease: { name: string; ownerId: string; assertOwned: () => Promise<void> }) => {
+      const startedAt = new Date()
+      const assertOwned = async () => {
+        await lease.assertOwned()
+      }
+      const persist = async (state: InventoryRefreshState) => {
+        await database.update(dataConnectionRuns).set(state).where(eq(dataConnectionRuns.id, runId))
+      }
+
+      const state: InventoryRefreshState = {
+        status: 'RUNNING',
+        importStatus: 'ALLEGRO_ONLY',
+        rowsImported: 0,
+        changedItemCount: 0,
+        automationDetailsJson: null,
+        error: null,
+        finishedAt: null,
+      }
+
+      await database.insert(dataConnectionRuns).values({
+        id: runId,
+        connectionId: input.connectionId,
+        triggerType: trigger,
+        startedAt,
+        ...state,
+      })
+
+      // No import, no catalog hook, no feed generation
+      await assertOwned()
+
+      const cursor = await buildInventoryRefreshCursor(database, input.connectionId, runId)
+
+      /*
+       * Persist the frozen plan before the first slice so a crash
+       * during slice one still leaves a resumable run.
+       */
+      state.automationDetailsJson = serializeAutomationDetailsWithCursor({ version: 1, platforms: [] }, cursor)
+      await persist({ ...state })
+
+      const advance = (next: InventoryRefreshCursor) =>
+        runInventoryRefreshSlice(input.connectionId, next, {
+          executionLease: { name: lease.name, ownerId: lease.ownerId }, assertOwned,
+        })
+
+      let result = await executeInventoryRefreshSlice({
+        trigger, runId, cursor, state, assertOwned, persist, advance,
+      })
+
+      if (trigger === 'SCHEDULED') {
+        result = await continueScheduledSlices({
+          result,
+          runSlice: currentState => executeInventoryRefreshSlice({
+            trigger, runId, cursor, state: currentState, assertOwned, persist, advance,
+          }),
+        })
+      }
+
+      return result
+    },
+  })
+}
+
+/**
  * Begin a manual full inventory refresh.
  *
  * Imports the source and freezes the batch plan once, then runs the
@@ -3015,15 +3113,69 @@ dataConnectionsApi.post(
     const connectionId = context.req.param('connectionId')
     const database = requireDatabase()
 
-    return withRenewingSchedulerLease({
-      ...inventoryRefreshLeaseOptions(database, connectionId),
-      action: async (lease) => {
-        const result = await executeInventoryImport(connectionId, lease)
-        return context.json(result.body, result.status as 200)
-      },
-    })
+    try {
+      return await withRenewingSchedulerLease({
+        ...inventoryRefreshLeaseOptions(database, connectionId),
+        action: async (lease) => {
+          // Authoritative RUNNING workflow check inside the lease.
+          // Prevents races between import and sync initiation,
+          // including between sliced execution units.
+          const [runningSync] = await database
+            .select({ id: dataConnectionRuns.id })
+            .from(dataConnectionRuns)
+            .where(
+              and(
+                eq(dataConnectionRuns.connectionId, connectionId),
+                eq(dataConnectionRuns.status, 'RUNNING'),
+              ),
+            )
+            .limit(1)
+
+          if (runningSync) {
+            throw new InventoryRefreshError(
+              'Készletfrissítés fut, import nem indítható.',
+              409,
+            )
+          }
+
+          const result = await executeInventoryImport(connectionId, lease)
+          return context.json(result.body, result.status as 200)
+        },
+      })
+    } catch (error) {
+      if (error instanceof InventoryRefreshError) {
+        return context.json({ error: error.message }, error.status as 409)
+      }
+      throw error
+    }
   },
 )
+
+/* ============================================================
+   ALLEGRO-ONLY INVENTORY SYNC
+   Manual trigger, uses latest valid snapshot, no import
+   ============================================================ */
+
+dataConnectionsApi.post(
+  '/:connectionId/allegro-sync',
+  async (context) => {
+    if (getCommerceHubUser(context)?.role !== 'ADMIN') return context.json({ message: 'Administrator access required' }, 403)
+    const connectionId = context.req.param('connectionId')
+    const body = await context.req.json().catch(() => null)
+    if (!uuid.test(connectionId) || body?.confirm !== true || typeof body?.runId !== 'string' || !uuid.test(body.runId)) {
+      return context.json({ message: 'Valid connectionId, runId and confirm=true are required' }, 400)
+    }
+    try {
+      const run = await beginAllegroOnlyInventorySync({ connectionId, runId: body.runId })
+      return context.json({ status: 'ok', run })
+    } catch (error) {
+      return context.json({ status: 'error', runId: body.runId,
+        message: error instanceof Error ? error.message : 'Allegro-only inventory sync failed; check this run before any retry.' },
+      error instanceof InventoryRefreshError ? error.status : 500)
+    }
+  },
+)
+
 /* ============================================================
    ACTIVATE INVENTORY SOURCE
    ============================================================ */

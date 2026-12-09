@@ -9,6 +9,7 @@ import {
   type ListingStory,
   type StoryEventInput,
 } from '../utils/inventoryRefreshStories'
+import { isActualImport } from '../utils/inventoryStats'
 import { hasFastPollEligibleHistoryWork, startHistoryPolling } from '../utils/historyPolling'
 import {
   hasActiveHistoryRows,
@@ -1194,6 +1195,8 @@ function InventoryRefreshHistoryGroup({
         ['Hibás batch', allegroDetails.failedBatches],
       ] as const
     : []
+  const isAllegroOnly = run.importStatus === 'ALLEGRO_ONLY'
+  const hasImport = isActualImport(run.importStatus)
 
   return (
     <details className="allegro-history-run">
@@ -1202,7 +1205,13 @@ function InventoryRefreshHistoryGroup({
         subtitle={`${formatTime(run.startedAt)} · ${run.triggerType === 'SCHEDULED' ? 'automatikus' : 'kézi'}`}
         status={status}
         tone={tone}
-        changeLabel={`${run.changedItemCount} változás`}
+        changeLabel={
+          isAllegroOnly
+            ? 'Nincs forrásimport'
+            : hasImport
+              ? `${run.changedItemCount} változás`
+              : 'változás nem ismert'
+        }
       />
       <div className="allegro-history-run-details">
         {overall.helper && (
@@ -1215,26 +1224,32 @@ function InventoryRefreshHistoryGroup({
           <span className="allegro-settings-eyebrow">
             FORRÁSIMPORT
           </span>
-          <div className="allegro-history-sync-metrics">
-            <span className="allegro-history-sync-metric">
-              Importált sor:{' '}
-              <strong>{run.rowsImported}</strong>
-            </span>
-            <span className="allegro-history-sync-metric">
-              Forrásváltozás:{' '}
-              <strong>{run.changedItemCount}</strong>
-            </span>
-            {run.importStatus && (
+          {isAllegroOnly ? (
+            <p className="allegro-history-run-note">
+              Ebben a futásban nincs forrásimport (csak Allegro szinkron).
+            </p>
+          ) : (
+            <div className="allegro-history-sync-metrics">
               <span className="allegro-history-sync-metric">
-                Import:{' '}
-                <strong>{run.importStatus}</strong>
+                Importált sor:{' '}
+                <strong>{hasImport ? run.rowsImported : '—'}</strong>
               </span>
-            )}
-            <span className="allegro-history-sync-metric">
-              Befejezés:{' '}
-              <strong>{run.finishedAt ? formatTime(run.finishedAt) : 'nincs rögzítve'}</strong>
-            </span>
-          </div>
+              <span className="allegro-history-sync-metric">
+                Forrásváltozás:{' '}
+                <strong>{hasImport ? run.changedItemCount : '—'}</strong>
+              </span>
+              {hasImport && (
+                <span className="allegro-history-sync-metric">
+                  Import:{' '}
+                  <strong>{run.importStatus}</strong>
+                </span>
+              )}
+              <span className="allegro-history-sync-metric">
+                Befejezés:{' '}
+                <strong>{run.finishedAt ? formatTime(run.finishedAt) : 'nincs rögzítve'}</strong>
+              </span>
+            </div>
+          )}
           {run.relatedImport !== null &&
             run.relatedImport !== undefined &&
             (overall.overall === 'interrupted' ||

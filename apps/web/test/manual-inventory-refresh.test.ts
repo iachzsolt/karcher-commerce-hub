@@ -14,6 +14,7 @@ const BASE = '/api'
 const CONNECTION = 'connection-1'
 const RUN_ID = 'run-1'
 const COLLECTION_URL = `${BASE}/data-connections/${CONNECTION}/full-inventory-refresh`
+const START_URL = `${BASE}/data-connections/${CONNECTION}/allegro-sync`
 const ADVANCE_URL = `${COLLECTION_URL}/${RUN_ID}/advance`
 const RUN_URL = `${COLLECTION_URL}/${RUN_ID}`
 
@@ -118,7 +119,7 @@ void describe('manual refresh start', () => {
     assert.equal(run?.status, 'RUNNING')
     assert.deepEqual(started, [RUN_ID])
     assert.equal(calls.length, 1)
-    assert.equal(calls[0].url, COLLECTION_URL)
+    assert.equal(calls[0].url, START_URL)
     assert.equal(calls[0].method, 'POST')
     assert.deepEqual(JSON.parse(calls[0].body ?? '{}'), { confirm: true, runId: RUN_ID })
   })
@@ -193,7 +194,7 @@ void describe('manual refresh start', () => {
     let advances = 0
 
     const { calls, request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL && call.method === 'POST') {
+      if (call.url === START_URL && call.method === 'POST') {
         startPosts += 1
         throw new Error('gateway timeout')
       }
@@ -226,7 +227,7 @@ void describe('manual refresh start', () => {
 
   void it('releases the run id when the follow-up GET is a genuine 404', async () => {
     const { request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL) throw new Error('network down')
+      if (call.url === START_URL) throw new Error('network down')
       return json({ message: 'not found' }, 404)
     })
     const action = actionWith(request)
@@ -306,7 +307,7 @@ void describe('advance loop', () => {
     let advances = 0
 
     const { calls, request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
       if (call.url === ADVANCE_URL) {
         advances += 1
         return json({ status: 'ok', run: inventoryRun() })
@@ -363,7 +364,7 @@ void describe('advance loop', () => {
     let gets = 0
 
     const { request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
       if (call.url === ADVANCE_URL) {
         advances += 1
         return json({ status: 'ok', run: inventoryRun({ status: 'COMPLETED' }) })
@@ -393,7 +394,7 @@ void describe('advance loop', () => {
     let advances = 0
 
     const { calls, request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
       if (call.url === ADVANCE_URL) {
         advances += 1
         if (advances === 1) throw new Error('network down')
@@ -431,7 +432,7 @@ void describe('advance loop', () => {
     let activeAtError: string | null = null
 
     const { request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
       if (call.url === ADVANCE_URL) {
         advances += 1
         if (advances === 1) return json({ message: 'unavailable' }, 503)
@@ -483,7 +484,7 @@ void describe('advance loop', () => {
     let clock = 1_000_000
 
     const { request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
       if (call.url === ADVANCE_URL) {
         advances += 1
         if (advances === 1) {
@@ -545,7 +546,7 @@ void describe('advance loop', () => {
 
   void it('stops on a terminal observation and clears the run', async () => {
     const { calls, request } = scriptedFetch(call =>
-      call.url === COLLECTION_URL
+      call.url === START_URL
         ? json({ status: 'ok', run: inventoryRun() })
         : json({
             status: 'ok',
@@ -575,7 +576,7 @@ void describe('advance loop', () => {
     let gets = 0
 
     const { calls, request } = scriptedFetch(call => {
-      if (call.url === COLLECTION_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
       if (call.url === ADVANCE_URL) {
         advances += 1
         return json({ status: 'ok', run: inventoryRun() })
@@ -593,7 +594,7 @@ void describe('advance loop', () => {
     loop.start()
     await drain(loop)
 
-    const startPosts = calls.filter(call => call.method === 'POST' && call.url === COLLECTION_URL)
+    const startPosts = calls.filter(call => call.method === 'POST' && call.url === START_URL)
     assert.equal(startPosts.length, 1, 'exactly one start POST for the whole session')
     assert.equal(advances, 5)
     assert.equal(gets, 6)
@@ -687,7 +688,7 @@ void describe('reload adoption', () => {
     await action.adopt(found!.connectionId, found!.runId)
 
     const startPosts = calls.filter(
-      call => call.method === 'POST' && call.url === COLLECTION_URL,
+      call => call.method === 'POST' && call.url === START_URL,
     )
     assert.deepEqual(startPosts, [], 'recovery must never create a second run')
   })

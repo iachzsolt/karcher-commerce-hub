@@ -3,6 +3,7 @@
   useState,
 } from 'react'
 import { API_BASE_URL } from '../config/api'
+import ManualInventoryRefreshPanel from '../components/ManualInventoryRefreshPanel'
 
 type InventorySyncSettings = {
   enabled: boolean
@@ -37,7 +38,9 @@ type AllegroImportIssuesResponse = {
   data?: AllegroImportIssue[]
   message?: string
 }
+
 function AllegroSettingsPage() {
+
   const [
     syncEnabled,
     setSyncEnabled,
@@ -78,6 +81,7 @@ function AllegroSettingsPage() {
   ] = useState<string | null>(
     null,
   )
+
 
   useEffect(() => {
     const loadData =
@@ -729,6 +733,7 @@ function AllegroSettingsPage() {
             </div>
           )}
       </div>
+      <ManualInventoryRefreshPanel />
     </section>
   )
 }
