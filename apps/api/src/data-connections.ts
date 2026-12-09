@@ -3015,32 +3015,41 @@ dataConnectionsApi.post(
     const connectionId = context.req.param('connectionId')
     const database = requireDatabase()
 
-    // Block import if an Allegro inventory synchronization is RUNNING
-    const [runningSync] = await database
-      .select({ id: dataConnectionRuns.id })
-      .from(dataConnectionRuns)
-      .where(
-        and(
-          eq(dataConnectionRuns.connectionId, connectionId),
-          eq(dataConnectionRuns.status, 'RUNNING'),
-        ),
-      )
-      .limit(1)
+    try {
+      return await withRenewingSchedulerLease({
+        ...inventoryRefreshLeaseOptions(database, connectionId),
+        action: async (lease) => {
+          // Authoritative RUNNING workflow check inside the lease.
+          // Prevents races between import and sync initiation,
+          // including between sliced execution units.
+          const [runningSync] = await database
+            .select({ id: dataConnectionRuns.id })
+            .from(dataConnectionRuns)
+            .where(
+              and(
+                eq(dataConnectionRuns.connectionId, connectionId),
+                eq(dataConnectionRuns.status, 'RUNNING'),
+              ),
+            )
+            .limit(1)
 
-    if (runningSync) {
-      return context.json(
-        { error: 'Készletfrissítés fut, import nem indítható.' },
-        409,
-      )
+          if (runningSync) {
+            throw new InventoryRefreshError(
+              'Készletfrissítés fut, import nem indítható.',
+              409,
+            )
+          }
+
+          const result = await executeInventoryImport(connectionId, lease)
+          return context.json(result.body, result.status as 200)
+        },
+      })
+    } catch (error) {
+      if (error instanceof InventoryRefreshError) {
+        return context.json({ error: error.message }, error.status as 409)
+      }
+      throw error
     }
-
-    return withRenewingSchedulerLease({
-      ...inventoryRefreshLeaseOptions(database, connectionId),
-      action: async (lease) => {
-        const result = await executeInventoryImport(connectionId, lease)
-        return context.json(result.body, result.status as 200)
-      },
-    })
   },
 )
 /* ============================================================
