@@ -2460,7 +2460,7 @@ function DataConnectionsSettings() {
                                 <button className="hub-primary-button" type="button"
                                   disabled={busy !== null || fullRefreshLocked}
                                   onClick={() => void handleFullRefresh(connection.id)}>
-                                  {fullRefreshBusy ? 'Teljes készletfrissítés…' : 'Teljes készletfrissítés – Allegro készlet frissítésével'}
+                                  {fullRefreshBusy ? 'Teljes készletfrissítés…' : 'Teljes készletfrissítés – Allegro készlet frissítésével (átmeneti)'}
                                 </button>
                               )}
                               {!connection.isActive && (
@@ -2520,7 +2520,7 @@ function DataConnectionsSettings() {
                               >
                                 {importing
                                   ? 'Beolvasás…'
-                                  : 'Forrás frissítése (csak beolvasás)'}
+                                  : 'Készletadatok beolvasása'}
                               </button>
                             </div>
                             {fullRefreshRun && (

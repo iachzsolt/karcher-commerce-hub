@@ -3015,6 +3015,25 @@ dataConnectionsApi.post(
     const connectionId = context.req.param('connectionId')
     const database = requireDatabase()
 
+    // Block import if an Allegro inventory synchronization is RUNNING
+    const [runningSync] = await database
+      .select({ id: dataConnectionRuns.id })
+      .from(dataConnectionRuns)
+      .where(
+        and(
+          eq(dataConnectionRuns.connectionId, connectionId),
+          eq(dataConnectionRuns.status, 'RUNNING'),
+        ),
+      )
+      .limit(1)
+
+    if (runningSync) {
+      return context.json(
+        { error: 'Készletfrissítés fut, import nem indítható.' },
+        409,
+      )
+    }
+
     return withRenewingSchedulerLease({
       ...inventoryRefreshLeaseOptions(database, connectionId),
       action: async (lease) => {
