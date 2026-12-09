@@ -1,8 +1,11 @@
 ﻿import {
   useEffect,
+  useRef,
   useState,
 } from 'react'
 import { API_BASE_URL } from '../config/api'
+import { createManualInventoryRefreshAction, fetchResumableInventoryRun, isTerminalInventoryRun, type ManualInventoryRun } from '../utils/manualInventoryRefresh'
+import { createInventoryRefreshLoop } from '../utils/manualInventoryRefreshLoop'
 
 type InventorySyncSettings = {
   enabled: boolean
@@ -66,6 +69,14 @@ type FullInventoryRefreshResponse = {
 }
 
 function AllegroSettingsPage() {
+  const fullRefresh = useRef(createManualInventoryRefreshAction(API_BASE_URL))
+  const fullRefreshLoop = useRef<ReturnType<typeof createInventoryRefreshLoop> | null>(null)
+  const [fullRefreshRun, setFullRefreshRun] = useState<ManualInventoryRun | null>(null)
+  const [fullRefreshBusy, setFullRefreshBusy] = useState(false)
+  const [fullRefreshActive, setFullRefreshActive] = useState(false)
+  const fullRefreshLocked = fullRefreshBusy || fullRefreshActive
+  const fullRefreshAdoptAttempted = useRef(false)
+
   const [
     syncEnabled,
     setSyncEnabled,
