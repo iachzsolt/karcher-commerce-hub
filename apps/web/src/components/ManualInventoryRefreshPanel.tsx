@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -11,6 +12,12 @@ import {
   type ManualInventoryRun,
 } from '../utils/manualInventoryRefresh'
 import { createInventoryRefreshLoop } from '../utils/manualInventoryRefreshLoop'
+import {
+  deriveAllegroSyncStatistics,
+  formatCounter,
+  type AllegroSyncStatistics,
+  type InventoryRunLike,
+} from '../utils/inventoryStats'
 
 type DataConnection = {
   id: string
@@ -48,6 +55,29 @@ async function readJson<T>(
   return data as T
 }
 
+function formatDate(
+  value: string | null,
+) {
+  if (!value) {
+    return null
+  }
+
+  const date =
+    new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return value
+  }
+
+  return new Intl.DateTimeFormat(
+    'hu-HU',
+    {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    },
+  ).format(date)
+}
+
 function ManualInventoryRefreshPanel() {
   const fullRefresh = useRef(createManualInventoryRefreshAction(API_BASE_URL))
   const fullRefreshLoop = useRef<ReturnType<typeof createInventoryRefreshLoop> | null>(null)
@@ -67,6 +97,13 @@ function ManualInventoryRefreshPanel() {
   ] = useState<ConnectionRow[]>([])
 
   const [selectedConnectionId, setSelectedConnectionId] = useState<string>('')
+
+  const [
+    allegroStats,
+    setAllegroStats,
+  ] = useState<AllegroSyncStatistics | null>(null)
+
+  const [allegroStatsLoading, setAllegroStatsLoading] = useState(false)
 
   const [loading, setLoading] = useState(true)
 
@@ -265,6 +302,73 @@ function ManualInventoryRefreshPanel() {
     void loadConnections()
   }, [])
 
+  const loadAllegroStats = useCallback(
+    async () => {
+      if (!selectedConnectionId) {
+        setAllegroStats(null)
+        return
+      }
+
+      setAllegroStatsLoading(true)
+
+      try {
+        const connection =
+          connections.find(
+            ({ connection }) => connection.id === selectedConnectionId,
+          )
+
+        const response =
+          await fetch(`${API_BASE_URL}/allegro/inventory-refresh-runs`)
+
+        const result =
+          (await response
+            .json()
+            .catch(() => null)) as
+          | {
+              status: string
+              runs: InventoryRunLike[]
+            }
+          | null
+
+        if (result === null || result.status !== 'ok') {
+          setAllegroStats(null)
+          return
+        }
+
+        const runs = result.runs
+          .filter(
+            (run) => run.connectionId === selectedConnectionId,
+          )
+          .sort(
+            (left, right) =>
+              new Date(right.startedAt ?? 0).getTime() -
+              new Date(left.startedAt ?? 0).getTime(),
+          )
+
+        const latestAttempted = runs[0] ?? null
+        const latestCompleted =
+          runs.find((run) => run.status === 'COMPLETED') ?? null
+
+        setAllegroStats(
+          deriveAllegroSyncStatistics(
+            connection?.connection.lastSuccessfulAt ?? null,
+            latestAttempted,
+            latestCompleted,
+          ),
+        )
+      } catch {
+        setAllegroStats(null)
+      } finally {
+        setAllegroStatsLoading(false)
+      }
+    },
+    [selectedConnectionId, connections],
+  )
+
+  useEffect(() => {
+    void loadAllegroStats()
+  }, [loadAllegroStats])
+
   if (loading) {
     return (
       <div className="hub-empty-state">
@@ -355,6 +459,153 @@ function ManualInventoryRefreshPanel() {
           {fullRefreshRun.error && <p>{fullRefreshRun.error}</p>}
           {fullRefreshActive && <button type="button" disabled={fullRefreshBusy} onClick={() => void observeFullRefresh()}>Készletfrissítés folytatása</button>}
         </div>
+      )}
+
+      {selectedConnectionId && (
+        <section className="manual-inventory-refresh-statistics">
+          <div className="hub-section-heading">
+            <div>
+              <h4>Készletfrissítés — estatisztika</h4>
+              {allegroStatsLoading && <span> · Betöltés…</span>}
+            </div>
+          </div>
+
+          <div className="connection-metrics-grid">
+            <div>
+              <span>
+                Rendelkezésre álló pillanatkép
+              </span>
+
+              <strong className="connection-date-value">
+                {allegroStats?.availableSnapshotAt
+                  ? formatDate(allegroStats.availableSnapshotAt)
+                  : '—'}
+              </strong>
+            </div>
+
+            <div>
+              <span>
+                Utolsó sikeres Allegro szinkron
+              </span>
+
+              <strong className="connection-date-value">
+                {allegroStats?.lastCompletedAt
+                  ? formatDate(allegroStats.lastCompletedAt)
+                  : '—'}
+              </strong>
+            </div>
+
+            {allegroStats?.lastSnapshotIdentity && (
+              <div>
+                <span>
+                  Pillanatképet alkalmazó futás
+                </span>
+
+                <strong>
+                  {allegroStats.lastSnapshotIdentity}
+                </strong>
+              </div>
+            )}
+
+            <div>
+              <span>
+                Legutóbbi kísérlet
+              </span>
+
+              <strong>
+                {allegroStats?.status ?? '—'}
+              </strong>
+
+              {allegroStats?.error !== null && (
+                <p>{allegroStats.error}</p>
+              )}
+            </div>
+          </div>
+
+          {allegroStats?.counters !== null && (
+            <div className="connection-metrics-grid">
+              <div>
+                <span>
+                  Feldolgozva
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.processed)}
+                </strong>
+              </div>
+
+              <div>
+                <span>
+                  Frissítve
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.updated)}
+                </strong>
+              </div>
+
+              <div>
+                <span>
+                  Visszakapcsolva
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.reactivated)}
+                </strong>
+              </div>
+
+              <div>
+                <span>
+                  Lekapcsolva
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.deactivated)}
+                </strong>
+              </div>
+
+              <div>
+                <span>
+                  Változatlan
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.unchanged)}
+                </strong>
+              </div>
+
+              <div>
+                <span>
+                  Kihagyva
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.skipped)}
+                </strong>
+              </div>
+
+              <div>
+                <span>
+                  Függőben
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.pending)}
+                </strong>
+              </div>
+
+              <div>
+                <span>
+                  Sikertelen
+                </span>
+
+                <strong>
+                  {formatCounter(allegroStats.counters.failed)}
+                </strong>
+              </div>
+            </div>
+          )}
+        </section>
       )}
     </section>
   )

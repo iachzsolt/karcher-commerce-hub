@@ -5,6 +5,12 @@ import {
   useState,
 } from 'react'
 import { API_BASE_URL } from '../config/api'
+import {
+  deriveImportStatistics,
+  formatCounter,
+  type ImportStatistics,
+  type InventoryRunLike,
+} from '../utils/inventoryStats'
 
 type DataConnection = {
   id: string
@@ -148,6 +154,28 @@ function formatDate(
   ).format(date)
 }
 
+async function fetchLatestRun(
+  connectionId: string,
+): Promise<InventoryRunLike | null> {
+  try {
+    const response =
+      await fetch(
+        `${API_BASE_URL}/data-connections/${connectionId}/runs/latest`,
+      )
+
+    const result =
+      (await response
+        .json()
+        .catch(() => null)) as
+      | { run: InventoryRunLike | null }
+      | null
+
+    return result?.run ?? null
+  } catch {
+    return null
+  }
+}
+
 function getStatusLabel(
   status: string,
 ) {
@@ -210,6 +238,27 @@ function getSourceLabel(
 
     default:
       return sourceType
+  }
+}
+
+function importStatusLabel(
+  status: string | null,
+) {
+  switch (status) {
+    case 'SUCCESS':
+      return 'Sikeres'
+
+    case 'NO_CHANGE':
+      return 'Nincs változás'
+
+    case 'FAILED':
+      return 'Sikertelen'
+
+    case 'ALLEGRO_ONLY':
+      return 'Csak Allegro szinkron'
+
+    default:
+      return status ?? '—'
   }
 }
 
@@ -327,6 +376,11 @@ function DataConnectionsSettings() {
       ConnectionMetric
     >
   >({})
+
+  const [
+    runStats,
+    setRunStats,
+  ] = useState<Record<string, ImportStatistics | null>>({})
 
   const [
     loading,
@@ -486,6 +540,49 @@ function DataConnectionsSettings() {
             metricEntries,
           ),
         )
+
+        const rowsById =
+          new Map(
+            result.data.map(
+              (row) => [row.connection.id, row] as const,
+            ),
+          )
+
+        const inventoryConnections =
+          result.data.filter(
+            ({ connection }) =>
+              connection.purpose === 'INVENTORY',
+          )
+
+        const statsEntries =
+          await Promise.allSettled(
+            inventoryConnections.map(
+              async ({ connection }) => {
+                const latestRun =
+                  await fetchLatestRun(connection.id)
+                const row = rowsById.get(connection.id)
+                return [
+                  connection.id,
+                  deriveImportStatistics(
+                    connection,
+                    row?.config ?? null,
+                    latestRun,
+                  ),
+                ] as const
+              },
+            ),
+          )
+
+        const nextStats: Record<string, ImportStatistics | null> = {}
+
+        for (const settled of statsEntries) {
+          if (settled.status === 'fulfilled') {
+            const [connectionId, stats] = settled.value
+            nextStats[connectionId] = stats
+          }
+        }
+
+        setRunStats(nextStats)
       } catch (loadError) {
         setError(
           loadError instanceof Error
@@ -2074,6 +2171,9 @@ function DataConnectionsSettings() {
                             normalizedCount: 0,
                           }
 
+                        const stats =
+                          runStats[connection.id] ?? null
+
                         const testing =
                           busy?.connectionId ===
                             connection.id &&
@@ -2234,6 +2334,100 @@ function DataConnectionsSettings() {
                                 </strong>
                               </div>
                             </div>
+
+                            {connection.purpose === 'INVENTORY' && (
+                              <div className="connection-import-statistics">
+                                <div>
+                                  <span>
+                                    Konfigurált forrás
+                                  </span>
+
+                                  <strong>
+                                    {getSourceLabel(
+                                      connection.sourceType,
+                                    )}{' '}
+                                    {config?.sheetName
+                                      ? `· ${config.sheetName}`
+                                      : ''}
+                                  </strong>
+                                </div>
+
+                                <div>
+                                  <span>
+                                    Utolsó sikeres beolvasás
+                                  </span>
+
+                                  <strong className="connection-date-value">
+                                    {formatDate(
+                                      connection
+                                        .lastSuccessfulAt,
+                                    ) ?? 'Nincs adat'}
+                                  </strong>
+                                </div>
+
+                                {stats !== null &&
+                                  stats.lastSnapshotAppliedAt !== null &&
+                                  stats.lastSnapshotAppliedAt !==
+                                    connection.lastSuccessfulAt && (
+                                  <div>
+                                    <span>
+                                      Legutóbbi alkalmazott
+                                      pillanatkép
+                                    </span>
+
+                                    <strong className="connection-date-value">
+                                      {formatDate(
+                                        stats
+                                          .lastSnapshotAppliedAt,
+                                      )}
+                                    </strong>
+                                  </div>
+                                )}
+
+                                <div>
+                                  <span>
+                                    Importált sorok
+                                  </span>
+
+                                  <strong>
+                                    {formatCounter(
+                                      stats?.rowsImported,
+                                    )}
+                                  </strong>
+                                </div>
+
+                                <div>
+                                  <span>
+                                    Változott cikkek
+                                  </span>
+
+                                  <strong>
+                                    {formatCounter(
+                                      stats?.changedItemCount,
+                                    )}
+                                  </strong>
+                                </div>
+
+                                <div>
+                                  <span>
+                                    Utolsó import állapota
+                                  </span>
+
+                                  <strong>
+                                    {importStatusLabel(
+                                      stats?.latestImportStatus ??
+                                        null,
+                                    )}
+                                  </strong>
+
+                                  {stats?.latestImportError !== null && (
+                                    <p>
+                                      {stats.latestImportError}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                            )}
 
                             {config && (
                               <div className="connection-config-grid">
