@@ -279,13 +279,13 @@ function ManualInventoryRefreshPanel() {
     <section className="hub-section manual-inventory-refresh-panel">
       <div className="hub-section-heading">
         <div>
-          <h3>Teljes készletfrissítés (átmeneti)</h3>
+<h3>Allegro készletszinkronizáció</h3>
 
-          <p>
-            Egyetlen műveletben beolvassa a külső forrásból a
-            készletet, és frissíti az Allegro ajánlatkészleteket.
-            Átmeneti megoldás a teljes automatizáció készüléséig.
-          </p>
+           <p>
+             A szinkronizáció a legutóbb sikeresen importált központi
+             készletadatokat használja, a Google Sheets újraolvasása
+             nélkül.
+           </p>
         </div>
       </div>
 
@@ -337,7 +337,7 @@ function ManualInventoryRefreshPanel() {
         >
             {fullRefreshBusy
               ? 'Indítás...'
-              : 'Készletbeolvasás és Allegro-frissítés (átmeneti)'}
+              : 'Allegro készletek frissítése'}
         </button>
 
         {fullRefreshRun && (
@@ -353,7 +353,7 @@ function ManualInventoryRefreshPanel() {
           {fullRefreshActive && <span> · A frissítés automatikusan folytatódik.</span>}
           {fullRefreshRun.finishedAt && <span> · Befejezve: {fullRefreshRun.finishedAt} · Forrásváltozás: {fullRefreshRun.changedItemCount ?? 0}. Az Allegro eredménye és a függő műveletek az Előzményekben láthatók.</span>}
           {fullRefreshRun.error && <p>{fullRefreshRun.error}</p>}
-          {fullRefreshActive && <button type="button" disabled={fullRefreshBusy} onClick={() => void observeFullRefresh()}>Futás állapotának ellenőrzése (csak olvasás)</button>}
+          {fullRefreshActive && <button type="button" disabled={fullRefreshBusy} onClick={() => void observeFullRefresh()}>Készletfrissítés folytatása</button>}
         </div>
       )}
     </section>

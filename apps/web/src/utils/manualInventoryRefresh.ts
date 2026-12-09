@@ -321,7 +321,7 @@ export function createManualInventoryRefreshAction(
 
       try {
         response = await request(
-          `${baseUrl}/data-connections/${connectionId}/full-inventory-refresh`,
+          `${baseUrl}/data-connections/${connectionId}/allegro-sync`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

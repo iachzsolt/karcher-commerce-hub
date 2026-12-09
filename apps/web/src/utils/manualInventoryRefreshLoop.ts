@@ -3,7 +3,7 @@ import {
   readInventoryRunNextAdvanceAt,
   type ManualInventoryAdvanceOutcome,
   type ManualInventoryRun,
-} from './manualInventoryRefresh'
+} from './manualInventoryRefresh.ts'
 
 /** Active, user-initiated run: fast enough to feel live, still polite. */
 export const INVENTORY_REFRESH_POLL_INTERVAL_MS = 3_000
