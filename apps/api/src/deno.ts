@@ -29,6 +29,9 @@ import {
   logDiagnostic,
   logDiagnosticError,
 } from './inventory-resume-diagnostics.js'
+import {
+  shouldUseFallbackDailyScheduler,
+} from './deno-scheduler.js'
 
 // Log-only listeners: no preventDefault, so termination semantics stay
 // unchanged, but a silent isolate failure now leaves a structured line.
@@ -154,10 +157,6 @@ function registerDailySchedulerCron(
 }
 
 function registerFallbackDailyScheduler() {
-  console.error(
-    'Registering fallback daily scheduler crons: data connection schedules unavailable',
-  )
-
   for (const pattern of dailyTimesToCronPatterns('["15:40"]')) {
     registerDailySchedulerCron(pattern)
   }
@@ -168,6 +167,10 @@ async function registerDataConnectionSchedulerCrons() {
     process.env.DATABASE_URL
 
   if (!databaseUrl) {
+    console.error(
+      'Registering fallback daily scheduler crons: data connection schedules unavailable',
+    )
+
     registerFallbackDailyScheduler()
     return
   }
@@ -218,6 +221,10 @@ async function registerDataConnectionSchedulerCrons() {
     }
 
     if (patterns.size === 0) {
+      console.error(
+        'Registering fallback daily scheduler crons: data connection schedules unavailable',
+      )
+
       registerFallbackDailyScheduler()
       return
     }
@@ -233,6 +240,10 @@ async function registerDataConnectionSchedulerCrons() {
       error,
     )
 
+    console.error(
+      'Registering fallback daily scheduler crons: data connection schedules unavailable',
+    )
+
     registerFallbackDailyScheduler()
   }
 }
@@ -240,12 +251,11 @@ async function registerDataConnectionSchedulerCrons() {
 // Keep top-level registration awaited: schedules remain database-authoritative.
 // This SELECT still wakes Neon on a cold start; static scheduling requires an
 // explicit, deployment-managed schedule source before it can safely replace it.
-const dataConnectionSchedulesEnabled =
-  process.env.COMMERCE_HUB_DATA_CONNECTION_SCHEDULES_ENABLED
-    ?.trim()
-    .toLowerCase()
-
-if (dataConnectionSchedulesEnabled === 'false') {
+if (
+  shouldUseFallbackDailyScheduler(
+    process.env.COMMERCE_HUB_DATA_CONNECTION_SCHEDULES_ENABLED,
+  )
+) {
   console.info(
     'Data connection schedules explicitly disabled; using fallback daily scheduler',
   )
