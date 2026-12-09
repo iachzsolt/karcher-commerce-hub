@@ -26,6 +26,7 @@ type DataConnection = {
   purpose: string
   isActive: boolean
   status: string
+  lastSuccessfulAt: string | null
 }
 
 type ConnectionRow = {
@@ -516,13 +517,13 @@ function ManualInventoryRefreshPanel() {
                 {allegroStats?.status ?? '—'}
               </strong>
 
-              {allegroStats?.error !== null && (
+              {allegroStats !== null && allegroStats.error !== null && (
                 <p>{allegroStats.error}</p>
               )}
             </div>
           </div>
 
-          {allegroStats?.counters !== null && (
+          {allegroStats !== null && allegroStats.counters !== null && (
             <div className="connection-metrics-grid">
               <div>
                 <span>

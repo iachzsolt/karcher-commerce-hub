@@ -2391,7 +2391,7 @@ function DataConnectionsSettings() {
 
                                   <strong>
                                     {formatCounter(
-                                      stats?.rowsImported,
+                                      stats?.rowsImported ?? null,
                                     )}
                                   </strong>
                                 </div>
@@ -2403,7 +2403,7 @@ function DataConnectionsSettings() {
 
                                   <strong>
                                     {formatCounter(
-                                      stats?.changedItemCount,
+                                      stats?.changedItemCount ?? null,
                                     )}
                                   </strong>
                                 </div>
@@ -2420,7 +2420,8 @@ function DataConnectionsSettings() {
                                     )}
                                   </strong>
 
-                                  {stats?.latestImportError !== null && (
+                                  {stats !== null &&
+                                    stats.latestImportError !== null && (
                                     <p>
                                       {stats.latestImportError}
                                     </p>
