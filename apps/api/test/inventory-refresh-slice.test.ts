@@ -582,7 +582,7 @@ void describe('slice timing diagnostics', () => {
     assert.equal(executionUnit.payload.accountId, 'account-1')
     assert.equal(executionUnit.payload.planIndex, 0)
     assert.equal(executionUnit.payload.batchIndex, 0)
-    assert.equal(executionUnit.payload.allegroApiCalls, 1)
+    assert.equal(executionUnit.payload.inventorySyncTransportInvocations, 1)
     assert.equal(typeof executionUnit.payload.listingResolutionMs, 'number')
     assert.equal(typeof executionUnit.payload.nextAdvanceDelayMs, 'number')
     assert.equal(executionUnit.payload.stopReason, 'WRITE_BUDGET')

@@ -20,6 +20,7 @@ export type InventoryRefreshState = {
 export type InventoryRefreshControllerDeps = {
   baseUrl: string
   request: ManualInventoryRequest
+  action?: ReturnType<typeof createManualInventoryRefreshAction>
   sleep?: (ms: number) => Promise<void>
   now?: () => number
 }
@@ -61,7 +62,9 @@ export class InventoryRefreshController {
 
   private ensureAction() {
     if (!this.action) {
-      this.action = createManualInventoryRefreshAction(this.deps.baseUrl, this.deps.request)
+      this.action =
+        this.deps.action ??
+        createManualInventoryRefreshAction(this.deps.baseUrl, this.deps.request)
     }
     return this.action
   }
@@ -86,8 +89,14 @@ export class InventoryRefreshController {
     } catch (e) {
       if (this.disposed || gen !== this.generation) return
       this.error = e instanceof Error ? e.message : 'Hiba'
-      // Sync active state with action for uncertain errors (5xx, network)
-      this.active = this.ensureAction().active
+      // Uncertain start (5xx, network, unreadable 2xx): the POST may have
+      // reached the backend and created the run. Keep the retained id and
+      // recover by observing the persisted run first instead of releasing it.
+      const retained = this.ensureAction().active
+      this.active = retained
+      if (retained) {
+        this.startLoop()
+      }
     } finally {
       if (!this.disposed && gen === this.generation) {
         this.busy = false
@@ -127,8 +136,40 @@ export class InventoryRefreshController {
     loop.start()
   }
 
-  adopt(run: { connectionId: string; runId: string }) {
-    this.active = run
+  async adopt(connectionId: string, runId: string) {
+    const gen = this.generation
+    if (this.disposed) return
+
+    const action = this.ensureAction()
+    const run = await action.adopt(connectionId, runId)
+
+    if (this.disposed || gen !== this.generation) return // stale
+
+    if (!run) {
+      // No resumable run to attach: clear any stale local attachment.
+      this.active = null
+      this.loop?.stop()
+      this.loop = null
+      this.run = null
+      this.error = null
+      this.emit()
+      return
+    }
+
+    if (isTerminalInventoryRun(run)) {
+      // Already terminal: display it, do not start the loop, never create a run.
+      this.active = null
+      this.loop?.stop()
+      this.loop = null
+      this.run = run
+      this.error = null
+      this.emit()
+      return
+    }
+
+    this.active = { connectionId, runId }
+    this.run = run
+    this.error = null
     this.startLoop()
     this.emit()
   }

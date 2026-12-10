@@ -694,7 +694,9 @@ export async function runInventoryRefreshSlice(
       remainingListings: remaining.length,
       unitListings: unitListingIds.length,
       listingResolutionMs,
-      allegroApiCalls: 1,
+      // Number of transport invocations (Allegro inventory-sync slice requests)
+      // issued for this execution unit. One transport call per slice by design.
+      inventorySyncTransportInvocations: 1,
     }
 
     await tracePhase('slice.lease-check', sliceDiagnostics, () => options.assertOwned())

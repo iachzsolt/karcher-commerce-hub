@@ -4,12 +4,14 @@ import { BrowserRouter } from 'react-router-dom'
 import './index.css'
 import App from './App.tsx'
 import AuthGate from './components/AuthGate.tsx'
-import { InventoryRefreshProvider } from './context/InventoryRefreshContext.tsx'
+import { InventoryRefreshProvider } from './context/InventoryRefreshContext'
+import { GlobalInventoryRefreshIndicator } from './components/GlobalInventoryRefreshIndicator.tsx'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <AuthGate>
       <InventoryRefreshProvider>
+        <GlobalInventoryRefreshIndicator />
         <BrowserRouter>
           <App />
         </BrowserRouter>

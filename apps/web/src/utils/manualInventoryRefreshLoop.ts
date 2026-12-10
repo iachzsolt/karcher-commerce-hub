@@ -1,4 +1,5 @@
 import {
+  isSupportedInventoryStatus,
   isTerminalInventoryRun,
   readInventoryRunNextAdvanceAt,
   type ManualInventoryAdvanceOutcome,
@@ -72,6 +73,31 @@ export function createInventoryRefreshLoop(options: {
     return Math.min(remaining, maxCooldownWaitMs)
   }
 
+  /**
+   * Reuse an advance-response run without a redundant targeted GET only when
+   * it is safe to drive from:
+   *  - runId matches the active run the loop is attached to;
+   *  - connection matches where the contract provides it;
+   *  - status is in the supported enum (RUNNING or a known terminal status);
+   *  - unknown statuses are never terminal and never reused.
+   * Anything else falls back to observing the persisted run.
+   */
+  const canReuseRun = (
+    active: { connectionId: string; runId: string } | null,
+    run: ManualInventoryRun & { connectionId?: string },
+  ): boolean => {
+    if (!run || typeof run.runId !== 'string' || !run.runId) return false
+    if (run.runId !== active?.runId) return false
+    if (!isSupportedInventoryStatus(run.status)) return false
+    if (
+      run.connectionId !== undefined &&
+      run.connectionId !== active?.connectionId
+    ) {
+      return false
+    }
+    return true
+  }
+
   const run = async () => {
     if (running || disposed) return
 
@@ -92,17 +118,27 @@ export function createInventoryRefreshLoop(options: {
         let waitMs = 0
 
         try {
-          let observed: ManualInventoryRun
+          let observed: ManualInventoryRun | null = null
 
           if (current) {
-            /*
-             * Reuse the authoritative run from the last advance response.
-             * The backend already confirmed the slice executed and returned
-             * the current status, so a targeted GET here would be redundant.
-             */
-            observed = current
-            current = null
-          } else {
+            if (canReuseRun(options.client.active, current)) {
+              /*
+               * Reuse the authoritative run from the last advance response.
+               * The backend already confirmed the slice executed and returned
+               * the current status, so a targeted GET here would be redundant.
+               */
+              observed = current
+              current = null
+            } else {
+              /*
+               * Not safe to reuse (stale/mismatched/unknown): re-sync with the
+               * persisted run before driving the next slice.
+               */
+              current = null
+            }
+          }
+
+          if (observed === null) {
             const observedResult = await options.client.observe()
             if (disposed) return
             // No active run id (terminal already observed) -> nothing to drive.
@@ -134,7 +170,7 @@ export function createInventoryRefreshLoop(options: {
             const advanced = outcome.run
             options.onRun(advanced)
             if (isTerminalInventoryRun(advanced)) return
-            if (advanced && typeof advanced.status === 'string') {
+            if (advanced && canReuseRun(options.client.active, advanced)) {
               /*
                * Authoritative advance response: drive from it without an
                * immediate observe GET. Re-sync on the next iteration only

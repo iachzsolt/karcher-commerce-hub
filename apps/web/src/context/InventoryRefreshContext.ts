@@ -1,6 +1,6 @@
-﻿import { createContext, useContext, useMemo, useEffect, type ReactNode } from 'react'
-import { API_BASE_URL } from '../config/api'
-import { InventoryRefreshController } from '../utils/inventoryRefreshController'
+import { createContext, useContext, useMemo, useEffect, createElement, type ReactNode } from 'react'
+import { API_BASE_URL } from '../config/api.ts'
+import { InventoryRefreshController } from '../utils/inventoryRefreshController.ts'
 
 const Ctx = createContext<InventoryRefreshController | null>(null)
 
@@ -27,7 +27,7 @@ export function InventoryRefreshProvider({ children }: { children: ReactNode }) 
     }
   }, [controller])
 
-  return <Ctx.Provider value={controller}>{children}</Ctx.Provider>
+  return createElement(Ctx.Provider, { value: controller }, children)
 }
 
 export function useInventoryRefreshController() {

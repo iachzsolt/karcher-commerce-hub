@@ -788,3 +788,184 @@ void describe('reload adoption', () => {
     )
   })
 })
+
+/* ------------------------------------------------------------------ *
+ * M1: advance reuse validation                                     *
+ * ------------------------------------------------------------------ */
+
+function m1Harness(opts: {
+  active: { connectionId: string; runId: string }
+  observeResult: ManualInventoryRun
+  advanceResults: ManualInventoryRun[]
+}) {
+  const active = opts.active
+  let gets = 0
+  let advances = 0
+  const runs: ManualInventoryRun[] = []
+  const errors: string[] = []
+  const sleeps: number[] = []
+  let clock = 1_000_000
+  let advanceIndex = 0
+
+  const loop = createInventoryRefreshLoop({
+    client: {
+      get active() {
+        return active
+      },
+      observe: async () => {
+        gets += 1
+        return opts.observeResult
+      },
+      advance: async () => {
+        advances += 1
+        const index = Math.min(advanceIndex, opts.advanceResults.length - 1)
+        advanceIndex += 1
+        return { kind: 'ADVANCED', run: opts.advanceResults[index] }
+      },
+    },
+    onRun: (run) => runs.push(run),
+    onError: (message) => errors.push(message),
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms)
+      clock += ms
+    },
+    pollIntervalMs: 1_000,
+  })
+
+  async function drain(ticks = 200) {
+    for (let i = 0; i < ticks && loop.running; i += 1) {
+      await Promise.resolve()
+    }
+  }
+
+  return {
+    loop,
+    runs,
+    errors,
+    sleeps,
+    gets: () => gets,
+    advances: () => advances,
+    drain,
+    stop: () => loop.stop(),
+  }
+}
+
+void describe('advance reuse validation (M1)', () => {
+  const active = { connectionId: CONNECTION, runId: RUN_ID }
+  const observeResult = inventoryRun()
+
+  void it('reuses a valid RUNNING advance response without a redundant observe', async () => {
+    const { loop, gets, advances, runs, stop } = m1Harness({
+      active,
+      observeResult,
+      advanceResults: [
+        inventoryRun(),
+        inventoryRun(),
+        inventoryRun({ status: 'COMPLETED' }),
+      ],
+    })
+    loop.start()
+    await harnessDrain(loop)
+    stop()
+
+    assert.equal(gets(), 1, 'one observe to start; no observe between slices')
+    assert.equal(advances(), 3, 'three slices driven from advance responses')
+    assert.equal(runs.at(-1)?.status, 'COMPLETED')
+  })
+
+  void it('wrong runId falls back to observing', async () => {
+    const { loop, gets, advances, stop } = m1Harness({
+      active,
+      observeResult,
+      advanceResults: [inventoryRun({ runId: 'other-run' })],
+    })
+    loop.start()
+    await drainTicks(loop, 100)
+    stop()
+
+    assert.ok(gets() >= 2, 'wrong runId triggers a re-observe before advancing again')
+    assert.ok(advances() >= 1)
+  })
+
+  void it('wrong connection falls back to observing', async () => {
+    const { loop, gets, advances, stop } = m1Harness({
+      active: { connectionId: 'other-connection', runId: RUN_ID },
+      observeResult: inventoryRun(),
+      advanceResults: [runWithConnection('RUNNING', CONNECTION)],
+    })
+    loop.start()
+    await drainTicks(loop, 100)
+    stop()
+
+    assert.ok(gets() >= 2, 'wrong connection triggers a re-observe')
+    assert.ok(advances() >= 1)
+  })
+
+  void it('unknown status is never terminal and falls back to observing', async () => {
+    const { loop, gets, advances, stop } = m1Harness({
+      active,
+      observeResult,
+      advanceResults: [inventoryRun({ status: 'UNKNOWN_STATUS' })],
+    })
+    loop.start()
+    await drainTicks(loop, 100)
+    stop()
+
+    assert.equal(isTerminalInventoryRun({ status: 'UNKNOWN_STATUS' }), false)
+    assert.ok(gets() >= 2, 'unknown status is not reused, falls back to observe')
+    assert.ok(advances() >= 1)
+    assert.equal(loop.running, true, 'unknown status never stops the loop')
+  })
+
+  void it('missing runId falls back to observing', async () => {
+    const { loop, gets, advances, stop } = m1Harness({
+      active,
+      observeResult,
+      advanceResults: [{ status: 'RUNNING' } as unknown as ManualInventoryRun],
+    })
+    loop.start()
+    await drainTicks(loop, 100)
+    stop()
+
+    assert.ok(gets() >= 2, 'run without runId is not reused, falls back to observe')
+    assert.ok(advances() >= 1)
+  })
+
+  void it('valid terminal advance stops the loop without a reuse observe', async () => {
+    const { loop, gets, advances, runs, stop } = m1Harness({
+      active,
+      observeResult,
+      advanceResults: [inventoryRun(), inventoryRun({ status: 'COMPLETED' })],
+    })
+    loop.start()
+    await harnessDrain(loop)
+    stop()
+
+    assert.equal(gets(), 1, 'one observe to start')
+    assert.equal(advances(), 2, 'two advances then a terminal stop')
+    assert.equal(runs.at(-1)?.status, 'COMPLETED')
+    assert.equal(loop.running, false)
+  })
+})
+
+async function drainTicks(loop: { running: boolean }, ticks: number) {
+  for (let i = 0; i < ticks && loop.running; i += 1) {
+    await Promise.resolve()
+  }
+}
+
+function harnessDrain(loop: { running: boolean }) {
+  return new Promise<void>((resolve) => {
+    void (async () => {
+      for (let i = 0; i < 500 && loop.running; i += 1) {
+        await Promise.resolve()
+      }
+      resolve()
+    })()
+  })
+}
+
+function runWithConnection(status: string, connectionId: string, runId = RUN_ID) {
+  return { runId, status, connectionId } as unknown as ManualInventoryRun
+}

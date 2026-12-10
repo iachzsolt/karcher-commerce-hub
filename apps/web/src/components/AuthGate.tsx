@@ -9,7 +9,6 @@ import {
   API_BASE_URL,
   setApiBearerToken,
 } from '../config/api'
-import { GlobalInventoryRefreshIndicator } from './GlobalInventoryRefreshIndicator'
 import './AuthGate.css'
 
 type GoogleCredentialResponse = {
@@ -128,7 +127,6 @@ export default function AuthGate({
     setApiBearerToken(null)
     setUser(null)
     setLoading(false)
-    window.dispatchEvent(new Event('commerce-hub:auth-required'))
   }, [])
 
   const validateCredential = useCallback(
@@ -335,12 +333,12 @@ export default function AuthGate({
           onClick={() => {
             window.google?.accounts.id.disableAutoSelect()
             clearSession()
+            window.dispatchEvent(new Event('commerce-hub:auth-required'))
           }}
         >
           Kijelentkezés
         </button>
       </div>
-      <GlobalInventoryRefreshIndicator />
       {children}
     </>
   )

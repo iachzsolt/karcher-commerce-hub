@@ -106,7 +106,7 @@ function ManualInventoryRefreshPanel() {
     return controller.subscribe(setControllerState)
   }, [controller])
 
-  const { active, run: controllerRun, busy } = controllerState
+  const { active, run: controllerRun, busy, error: controllerError } = controllerState
   const fullRefreshRun = controllerRun
   const fullRefreshBusy = busy
   const fullRefreshActive = active !== null
@@ -221,7 +221,7 @@ function ManualInventoryRefreshPanel() {
       setError(null)
 
       try {
-        controller.adopt(resumable)
+        await controller.adopt(connection.id, resumable.runId)
       } catch (adoptError) {
         setError(adoptError instanceof Error ? adoptError.message : 'A futás állapota nem ellenőrizhető.')
       }
@@ -313,9 +313,21 @@ function ManualInventoryRefreshPanel() {
         </div>
       </div>
 
-      {error && (
+      {(error || controllerError) && (
         <div className="connection-message connection-message-error">
-          {error}
+          {error || controllerError}
+          {controllerError && active && selectedConnectionId && (
+            <button
+              type="button"
+              className="hub-secondary-button"
+              onClick={() => {
+                setError(null)
+                void observeFullRefresh()
+              }}
+            >
+              Állapot újraellenőrzése
+            </button>
+          )}
         </div>
       )}
 

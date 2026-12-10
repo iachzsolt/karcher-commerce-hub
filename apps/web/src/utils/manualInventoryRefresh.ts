@@ -127,15 +127,36 @@ export class ManualInventoryRefreshError extends Error {
 }
 
 /**
- * Only RUNNING is non-terminal. This mirrors the backend `/advance` guard
- * (`run.status !== 'RUNNING'` is already finished) so COMPLETED, FAILED,
- * IMPORT_ONLY, INTERRUPTED and any future terminal status all stop the loop.
+ * Statuses the backend guarantees to be final for a sliced manual run. Only
+ * RUNNING is non-terminal. Anything not listed here (including future or
+ * unknown statuses) is never treated as terminal: the run stays locked and
+ * the loop re-observes instead of stopping on an unrecognized value.
+ */
+export const TERMINAL_INVENTORY_RUN_STATUSES = new Set([
+  'COMPLETED',
+  'FAILED',
+  'IMPORT_ONLY',
+  'INTERRUPTED',
+  'READY_WITH_WARNINGS',
+  'SUCCESS',
+])
+
+export function isSupportedInventoryStatus(
+  status: string | null | undefined,
+): boolean {
+  if (typeof status !== 'string') return false
+  return status === 'RUNNING' || TERMINAL_INVENTORY_RUN_STATUSES.has(status)
+}
+
+/**
+ * Only a known terminal status stops the refresh loop. Unknown statuses are
+ * never terminal so an unrecognized value never releases the run id.
  */
 export function isTerminalInventoryRun(
   run: { status?: string | null } | null | undefined,
 ): boolean {
   const status = run?.status
-  return typeof status === 'string' && status !== 'RUNNING'
+  return typeof status === 'string' && TERMINAL_INVENTORY_RUN_STATUSES.has(status)
 }
 
 /**
