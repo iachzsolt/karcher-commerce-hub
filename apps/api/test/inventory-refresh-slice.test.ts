@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { after, describe, it } from 'node:test'
+import { after, afterEach, beforeEach, describe, it } from 'node:test'
 import {
   INVENTORY_REFRESH_SLICE_DEFAULTS,
   MAX_LISTINGS_PER_BATCH,
@@ -27,6 +27,7 @@ import {
 import { buildInventoryAutomationDiagnostics } from '../src/inventory-automation-diagnostics.ts'
 import { runInventoryRefreshSlice } from '../src/platform-automation.ts'
 import { allegroAuth } from '../src/allegro-auth.ts'
+import { DIAGNOSTIC_LOG_PREFIX, setDiagnosticSink } from '../src/inventory-resume-diagnostics.ts'
 
 function budget(overrides: Partial<typeof INVENTORY_REFRESH_SLICE_DEFAULTS> = {}, now = 1_000) {
   return createSliceBudget({ ...INVENTORY_REFRESH_SLICE_DEFAULTS, ...overrides }, now)
@@ -534,5 +535,74 @@ void describe('slice driver', () => {
     assert.equal(result.results.length, 1)
     assert.equal(result.results[0].outcome, 'SKIPPED')
     assert.equal(result.results[0].status, 204)
+  })
+})
+
+void describe('slice timing diagnostics', () => {
+  let captured: { level: string; payload: Record<string, unknown> }[] = []
+  let restoreSink: () => void = () => {}
+
+  function parseDiagnostic(line: string): Record<string, unknown> {
+    assert.ok(line.startsWith(`${DIAGNOSTIC_LOG_PREFIX} `), line)
+    return JSON.parse(line.slice(DIAGNOSTIC_LOG_PREFIX.length + 1)) as Record<string, unknown>
+  }
+
+  beforeEach(() => {
+    captured = []
+    restoreSink = setDiagnosticSink({
+      info: line => captured.push({ level: 'info', payload: parseDiagnostic(line) }),
+      error: line => captured.push({ level: 'error', payload: parseDiagnostic(line) }),
+    })
+  })
+
+  afterEach(() => {
+    restoreSink()
+  })
+
+  void it('emits timing, index and count fields around the slice, never listing ids', async () => {
+    stubInventorySync(() =>
+      report({
+        processedListingIds: ['listing-a'],
+        mutationAttempts: 1,
+        stopReason: 'WRITE_BUDGET',
+        nextAdvanceAt: 9_000,
+      }),
+    )
+
+    const state = cursor()
+    await runInventoryRefreshSlice('connection-1', state, {
+      executionLease: lease,
+      assertOwned,
+    })
+
+    const executionUnit = captured.find(
+      entry => entry.payload.phase === 'slice.execution-unit' && entry.payload.event === 'info',
+    )
+    assert.ok(executionUnit, 'slice.execution-unit log should be present')
+    assert.equal(executionUnit.payload.accountId, 'account-1')
+    assert.equal(executionUnit.payload.planIndex, 0)
+    assert.equal(executionUnit.payload.batchIndex, 0)
+    assert.equal(executionUnit.payload.allegroApiCalls, 1)
+    assert.equal(typeof executionUnit.payload.listingResolutionMs, 'number')
+    assert.equal(typeof executionUnit.payload.nextAdvanceDelayMs, 'number')
+    assert.equal(executionUnit.payload.stopReason, 'WRITE_BUDGET')
+    // nextAdvanceAt = 9000 in the past relative to now() => delay clamps to 0
+    assert.equal(executionUnit.payload.nextAdvanceDelayMs, 0)
+
+    const pendingReconcile = captured.find(
+      entry => entry.payload.phase === 'slice.pending-reconcile' && entry.payload.event === 'end',
+    )
+    assert.ok(pendingReconcile, 'slice.pending-reconcile phase should be timed')
+    assert.equal(typeof pendingReconcile.payload.durationMs, 'number')
+
+    const leaseCheck = captured.find(
+      entry => entry.payload.phase === 'slice.lease-check' && entry.payload.event === 'end',
+    )
+    assert.ok(leaseCheck)
+    assert.equal(typeof leaseCheck.payload.durationMs, 'number')
+    assert.equal(leaseCheck.payload.listingResolutionMs, executionUnit.payload.listingResolutionMs)
+
+    const payloadText = JSON.stringify(captured)
+    assert.doesNotMatch(payloadText, /listing-[a-d]/, 'no listing ids may leak into diagnostics')
   })
 })

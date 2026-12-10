@@ -134,7 +134,8 @@ export class ManualInventoryRefreshError extends Error {
 export function isTerminalInventoryRun(
   run: { status?: string | null } | null | undefined,
 ): boolean {
-  return Boolean(run) && run?.status !== 'RUNNING'
+  const status = run?.status
+  return typeof status === 'string' && status !== 'RUNNING'
 }
 
 /**

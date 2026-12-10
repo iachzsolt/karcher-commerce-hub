@@ -675,16 +675,26 @@ export async function runInventoryRefreshSlice(
     // Durable checkpoint: one execution unit per slice.
     if (unitsExecuted > 0) break
 
+    const listingResolutionStartedAt = performance.now()
     const remaining = remainingBatchListingIds(plan)
     const unitListingIds = nextExecutionUnitListingIds(plan)
+    const listingResolutionMs = Number(
+      Math.max(0, performance.now() - listingResolutionStartedAt).toFixed(0),
+    )
 
     const sliceDiagnostics = {
       runId: cursor.runId,
       connectionId,
+      accountId: plan.accountId,
       planIndex: cursor.planIndex,
+      planCount: cursor.plans.length,
       batchIndex: plan.batchIndex,
+      batchCount:
+        plan.kind === 'ALLEGRO' ? plan.batches.length : null,
       remainingListings: remaining.length,
       unitListings: unitListingIds.length,
+      listingResolutionMs,
+      allegroApiCalls: 1,
     }
 
     await tracePhase('slice.lease-check', sliceDiagnostics, () => options.assertOwned())
@@ -763,21 +773,24 @@ export async function runInventoryRefreshSlice(
      * run; its journal command id stays unresolved, so a later run
      * reconciles that same command instead of dispatching a new one.
      */
-    expireUnresolvedPendingListings(plan, now())
+    await tracePhase(
+      'slice.pending-reconcile',
+      sliceDiagnostics,
+      () => {
+        expireUnresolvedPendingListings(plan, now())
+      },
+    )
 
     const batchSize = plan.batches[plan.batchIndex]?.length ?? 0
     logDiagnostic('slice.execution-unit', 'info', {
-      runId: cursor.runId,
-      connectionId,
-      batchIndex: plan.batchIndex,
-      batchCount: plan.batches.length,
-      unitListings: unitListingIds.length,
+      ...sliceDiagnostics,
       processedListings: report.processedListingIds.length,
       completedInBatch: plan.completedListingIds.length,
       batchSize,
       pendingInBatch: plan.partial.pendingListingIds.length,
       batchComplete: isCurrentBatchComplete(plan),
       stopReason: report.stopReason,
+      nextAdvanceDelayMs: Math.max(0, report.nextAdvanceAt - now()),
     })
 
     /*

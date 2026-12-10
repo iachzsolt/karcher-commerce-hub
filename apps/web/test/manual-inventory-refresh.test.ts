@@ -302,7 +302,7 @@ void describe('active run retention', () => {
  * ------------------------------------------------------------------ */
 
 void describe('advance loop', () => {
-  void it('issues one advance after observing a RUNNING run, then stops', async () => {
+  void it('issues one advance after observing a RUNNING run and stops on a terminal advance response', async () => {
     let gets = 0
     let advances = 0
 
@@ -310,16 +310,11 @@ void describe('advance loop', () => {
       if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
       if (call.url === ADVANCE_URL) {
         advances += 1
-        return json({ status: 'ok', run: inventoryRun() })
+        return json({ status: 'ok', run: inventoryRun({ status: 'COMPLETED' }) })
       }
 
       gets += 1
-      return json({
-        status: 'ok',
-        run: inventoryRun(
-          gets === 1 ? {} : { status: 'COMPLETED', finishedAt: '2026-11-09T10:00:00.000Z' },
-        ),
-      })
+      return json({ status: 'ok', run: inventoryRun() })
     })
 
     const action = actionWith(request)
@@ -331,9 +326,48 @@ void describe('advance loop', () => {
     await drain(loop)
 
     assert.equal(advances, 1)
+    assert.equal(gets, 1, 'one observe to start; no redundant observe after a terminal advance')
     assert.deepEqual(
       calls.map(call => call.url),
-      [RUN_URL, ADVANCE_URL, RUN_URL],
+      [RUN_URL, ADVANCE_URL],
+      'no observe GET between the start observe and the terminal advance',
+    )
+  })
+
+  /* -------------------------------------------------------------- *
+   * Incomplete advance payload falls back to observing the run
+   * -------------------------------------------------------------- */
+
+  void it('re-observes after an advance response without an authoritative run', async () => {
+    let gets = 0
+    let advances = 0
+
+    const { calls, request } = scriptedFetch(call => {
+      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === ADVANCE_URL) {
+        advances += 1
+        // First advance omits the run status: not authoritative -> re-observe.
+        if (advances === 1) return json({ status: 'ok', run: { runId: RUN_ID } })
+        return json({ status: 'ok', run: inventoryRun({ status: 'COMPLETED' }) })
+      }
+
+      gets += 1
+      return json({ status: 'ok', run: inventoryRun() })
+    })
+
+    const action = actionWith(request)
+    const { loop } = loopHarness(action)
+
+    await action.start(CONNECTION, () => undefined)
+    calls.length = 0
+    loop.start()
+    await drain(loop)
+
+    assert.equal(advances, 2)
+    assert.equal(gets, 2, 'incomplete payload triggers a re-observe before advancing again')
+    assert.deepEqual(
+      calls.map(call => `${call.method} ${call.url}`),
+      [`GET ${RUN_URL}`, `POST ${ADVANCE_URL}`, `GET ${RUN_URL}`, `POST ${ADVANCE_URL}`],
     )
   })
 
@@ -571,20 +605,26 @@ void describe('advance loop', () => {
    * I. repeated polling never repeats the start POST
    * -------------------------------------------------------------- */
 
-  void it('never repeats the start POST while polling the same run', async () => {
+  void it('drives multiple slices from advance responses with one observe and no new start POST', async () => {
     let advances = 0
     let gets = 0
+    let startPosts = 0
 
     const { calls, request } = scriptedFetch(call => {
-      if (call.url === START_URL) return json({ status: 'ok', run: inventoryRun() })
+      if (call.url === START_URL) {
+        startPosts += 1
+        return json({ status: 'ok', run: inventoryRun() })
+      }
       if (call.url === ADVANCE_URL) {
         advances += 1
-        return json({ status: 'ok', run: inventoryRun() })
+        return json({
+          status: 'ok',
+          run: inventoryRun(advances >= 5 ? { status: 'COMPLETED' } : {}),
+        })
       }
 
       gets += 1
-      // Five polling rounds, then a terminal run.
-      return json({ status: 'ok', run: inventoryRun(gets >= 6 ? { status: 'COMPLETED' } : {}) })
+      return json({ status: 'ok', run: inventoryRun() })
     })
 
     const action = actionWith(request)
@@ -594,11 +634,14 @@ void describe('advance loop', () => {
     loop.start()
     await drain(loop)
 
-    const startPosts = calls.filter(call => call.method === 'POST' && call.url === START_URL)
-    assert.equal(startPosts.length, 1, 'exactly one start POST for the whole session')
-    assert.equal(advances, 5)
-    assert.equal(gets, 6)
-    assert.equal(action.active, null)
+    const startPostsSeen = calls.filter(
+      call => call.method === 'POST' && call.url === START_URL,
+    )
+    assert.equal(startPostsSeen.length, 1, 'exactly one start POST for the whole session')
+    assert.equal(startPosts, 1, 'the start POST is never repeated while advancing')
+    assert.equal(advances, 5, 'five slices driven from advance responses')
+    assert.equal(gets, 1, 'one observe to start; no observe GET between slices')
+    assert.equal(action.active, null, 'terminal advance releases the id')
   })
 })
 

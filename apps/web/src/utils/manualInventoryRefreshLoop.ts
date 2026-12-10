@@ -78,20 +78,41 @@ export function createInventoryRefreshLoop(options: {
     running = true
     let observeFailures = 0
 
+    /**
+     * Authoritative state the loop is currently driving from. When set, the
+     * loop reuses the run the last advance returned instead of issuing a
+     * redundant targeted GET before the next slice. Cleared whenever the
+     * loop needs to re-sync with the persisted server state (cooldown,
+     * uncertain/error outcome, or an incomplete advance payload).
+     */
+    let current: ManualInventoryRun | null = null
+
     try {
       while (!disposed) {
         let waitMs = 0
 
         try {
-          const observed = await options.client.observe()
-          if (disposed) return
-          // No active run id (terminal already observed) -> nothing to drive.
-          if (!observed) return
+          let observed: ManualInventoryRun
+
+          if (current) {
+            /*
+             * Reuse the authoritative run from the last advance response.
+             * The backend already confirmed the slice executed and returned
+             * the current status, so a targeted GET here would be redundant.
+             */
+            observed = current
+            current = null
+          } else {
+            const observedResult = await options.client.observe()
+            if (disposed) return
+            // No active run id (terminal already observed) -> nothing to drive.
+            if (!observedResult) return
+            observed = observedResult
+            observeFailures = 0
+          }
 
           options.onRun(observed)
           if (isTerminalInventoryRun(observed)) return
-
-          observeFailures = 0
 
           /*
            * Pacing lives in the durable cursor. Waiting here avoids an
@@ -110,15 +131,31 @@ export function createInventoryRefreshLoop(options: {
           if (disposed) return
 
           if (outcome.kind === 'ADVANCED') {
-            options.onRun(outcome.run)
-            if (isTerminalInventoryRun(outcome.run)) return
-            // Observe again immediately: the GET is the source of truth.
-            waitMs = 0
+            const advanced = outcome.run
+            options.onRun(advanced)
+            if (isTerminalInventoryRun(advanced)) return
+            if (advanced && typeof advanced.status === 'string') {
+              /*
+               * Authoritative advance response: drive from it without an
+               * immediate observe GET. Re-sync on the next iteration only
+               * when the response stops being usable or the cooldown elapses.
+               */
+              current = advanced
+              waitMs = cooldownWait(readInventoryRunNextAdvanceAt(advanced))
+            } else {
+              /*
+               * Incomplete / ambiguous advance payload: fall back to
+               * observing the persisted run before anything else.
+               */
+              current = null
+              waitMs = 0
+            }
           } else if (outcome.kind === 'COOLDOWN') {
             if (outcome.run) options.onRun(outcome.run)
             options.onNotice?.(outcome.message)
             const waitForCooldown = cooldownWait(outcome.nextAdvanceAt)
             waitMs = waitForCooldown > 0 ? waitForCooldown : pollIntervalMs
+            current = null
           } else if (outcome.kind === 'NO_ACTIVE_RUN') {
             return
           } else {
@@ -129,6 +166,7 @@ export function createInventoryRefreshLoop(options: {
              */
             options.onError(outcome.message)
             waitMs = pollIntervalMs
+            current = null
           }
         } catch (error) {
           if (disposed) return
@@ -145,6 +183,7 @@ export function createInventoryRefreshLoop(options: {
           if (observeFailures >= maxObserveFailures) return
 
           waitMs = pollIntervalMs
+          current = null
         }
 
         if (waitMs > 0) await sleep(waitMs)

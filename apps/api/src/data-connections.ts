@@ -2002,6 +2002,26 @@ async function advanceSlicedInventoryRefresh(input: {
         return { run: loadedRun, cursor: loadedCursor }
       }, validated => summarizeInventoryCursor(validated.cursor))
 
+      const resolvedListingCount = cursor.plans.reduce(
+        (total, plan) =>
+          total +
+            (plan.kind === 'ALLEGRO'
+              ? plan.batches.reduce((sum, batch) => sum + batch.length, 0)
+              : 0),
+        0,
+      )
+      const nextAdvanceDelayMs =
+        cursor.nextAdvanceAt !== null
+          ? Math.max(0, cursor.nextAdvanceAt - Date.now())
+          : null
+
+      logDiagnostic('resume.listing-resolution', 'info', {
+        ...diagnostics,
+        resolvedListingCount,
+        planCount: cursor.plans.length,
+        nextAdvanceDelayMs,
+      })
+
       const assertOwned = async () => {
         await lease.assertOwned()
       }
