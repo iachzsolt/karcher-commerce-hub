@@ -2,7 +2,7 @@ import { createContext, useContext, useMemo, useEffect, createElement, type Reac
 import { API_BASE_URL } from '../config/api.ts'
 import { InventoryRefreshController } from '../utils/inventoryRefreshController.ts'
 
-const Ctx = createContext<InventoryRefreshController | null>(null)
+export const InventoryRefreshContext = createContext<InventoryRefreshController | null>(null)
 
 function createAuthenticatedRequest(): (input: string, init?: RequestInit) => Promise<Response> {
   return (input, init) => fetch(input, init)
@@ -27,11 +27,11 @@ export function InventoryRefreshProvider({ children }: { children: ReactNode }) 
     }
   }, [controller])
 
-  return createElement(Ctx.Provider, { value: controller }, children)
+  return createElement(InventoryRefreshContext.Provider, { value: controller }, children)
 }
 
 export function useInventoryRefreshController() {
-  const c = useContext(Ctx)
+  const c = useContext(InventoryRefreshContext)
   if (!c) throw new Error('InventoryRefreshProvider missing')
   return c
 }

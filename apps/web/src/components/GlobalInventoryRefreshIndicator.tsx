@@ -1,12 +1,12 @@
-import { useEffect, useState } from 'react'
+import React from 'react'
 import { Link } from 'react-router-dom'
 import { useInventoryRefreshController } from '../context/InventoryRefreshContext'
 
 export function GlobalInventoryRefreshIndicator() {
   const controller = useInventoryRefreshController()
-  const [state, setState] = useState(controller.getState())
+  const [state, setState] = React.useState(controller.getState())
 
-  useEffect(() => {
+  React.useEffect(() => {
     return controller.subscribe(setState)
   }, [controller])
 
