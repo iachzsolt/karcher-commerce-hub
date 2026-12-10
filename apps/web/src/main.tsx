@@ -11,8 +11,8 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <AuthGate>
       <InventoryRefreshProvider>
-        <GlobalInventoryRefreshIndicator />
         <BrowserRouter>
+          <GlobalInventoryRefreshIndicator />
           <App />
         </BrowserRouter>
       </InventoryRefreshProvider>
