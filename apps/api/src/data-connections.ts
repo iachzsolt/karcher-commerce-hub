@@ -1169,8 +1169,48 @@ dataConnectionsApi.get(
         )
         .limit(1)
 
+    const [latestImportRun] =
+      await database
+        .select({
+          id: inventoryImportRuns.id,
+          status: inventoryImportRuns.status,
+          rowsRead: inventoryImportRuns.rowsRead,
+          rowsImported:
+            inventoryImportRuns.rowsImported,
+          rowsNormalizedToZero:
+            inventoryImportRuns
+              .rowsNormalizedToZero,
+          changedItemCount:
+            inventoryImportRuns.changedItemCount,
+          error: inventoryImportRuns.error,
+          startedAt:
+            inventoryImportRuns.startedAt,
+          finishedAt:
+            inventoryImportRuns.finishedAt,
+        })
+        .from(inventoryImportRuns)
+        .where(
+          eq(
+            inventoryImportRuns.connectionId,
+            connectionId,
+          ),
+        )
+        .orderBy(
+          desc(
+            inventoryImportRuns.startedAt,
+          ),
+          desc(
+            inventoryImportRuns.createdAt,
+          ),
+          desc(inventoryImportRuns.id),
+        )
+        .limit(1)
+
     if (!run) {
-      return context.json({ run: null })
+      return context.json({
+        run: null,
+        latestImportRun: latestImportRun ?? null,
+      })
     }
 
     const {
@@ -1186,6 +1226,7 @@ dataConnectionsApi.get(
             automationDetailsJson,
           ),
       },
+      latestImportRun: latestImportRun ?? null,
     })
   },
 )

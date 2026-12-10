@@ -8,7 +8,10 @@ import { API_BASE_URL } from '../config/api'
 import {
   deriveImportStatistics,
   formatCounter,
+  hungarianImportStatusLabel,
+  hungarianRunStatusLabel,
   type ImportStatistics,
+  type IndependentImportLike,
   type InventoryRunLike,
 } from '../utils/inventoryStats'
 
@@ -167,10 +170,39 @@ async function fetchLatestRun(
       (await response
         .json()
         .catch(() => null)) as
-      | { run: InventoryRunLike | null }
+      | {
+          run: InventoryRunLike | null
+          latestImportRun?: IndependentImportLike | null
+        }
       | null
 
-    return result?.run ?? null
+    const independentImport = result?.latestImportRun ?? null
+
+    if (!result?.run) {
+      if (!independentImport) return null
+      return {
+        id: null,
+        connectionId,
+        connectionName: null,
+        triggerType: null,
+        status: null,
+        importStatus: null,
+        rowsImported: null,
+        changedItemCount: null,
+        error: null,
+        automationDetails: null,
+        relatedImport: null,
+        startedAt: independentImport.startedAt,
+        finishedAt: independentImport.finishedAt,
+        latestImportRun: independentImport,
+      }
+    }
+
+    return {
+      ...result.run,
+      latestImportRun:
+        independentImport ?? result.run.latestImportRun ?? null,
+    }
   } catch {
     return null
   }
@@ -238,27 +270,6 @@ function getSourceLabel(
 
     default:
       return sourceType
-  }
-}
-
-function importStatusLabel(
-  status: string | null,
-) {
-  switch (status) {
-    case 'SUCCESS':
-      return 'Sikeres'
-
-    case 'NO_CHANGE':
-      return 'Nincs változás'
-
-    case 'FAILED':
-      return 'Sikertelen'
-
-    case 'ALLEGRO_ONLY':
-      return 'Csak Allegro szinkron'
-
-    default:
-      return status ?? '—'
   }
 }
 
@@ -2354,15 +2365,31 @@ function DataConnectionsSettings() {
 
                                 <div>
                                   <span>
-                                    Utolsó sikeres beolvasás
+                                    Legutóbbi kísérlet
                                   </span>
 
-                                  <strong className="connection-date-value">
-                                    {formatDate(
-                                      connection
-                                        .lastSuccessfulAt,
-                                    ) ?? 'Nincs adat'}
+                                  <strong>
+                                    {hungarianRunStatusLabel(
+                                      stats?.latestAttemptStatus ??
+                                        null,
+                                    )}
                                   </strong>
+
+                                  {stats?.latestAttemptAt && (
+                                    <small>
+                                      {formatDate(
+                                        stats.latestAttemptAt,
+                                      )}
+                                    </small>
+                                  )}
+
+                                  {stats !== null &&
+                                    stats.latestAttemptError !==
+                                      null && (
+                                    <p>
+                                      {stats.latestAttemptError}
+                                    </p>
+                                  )}
                                 </div>
 
                                 {stats !== null &&
@@ -2410,11 +2437,25 @@ function DataConnectionsSettings() {
 
                                 <div>
                                   <span>
+                                    Utolsó importban 0-ra
+                                    normalizálva
+                                  </span>
+
+                                  <strong>
+                                    {formatCounter(
+                                      stats?.rowsNormalizedToZero ??
+                                        null,
+                                    )}
+                                  </strong>
+                                </div>
+
+                                <div>
+                                  <span>
                                     Utolsó import állapota
                                   </span>
 
                                   <strong>
-                                    {importStatusLabel(
+                                    {hungarianImportStatusLabel(
                                       stats?.latestImportStatus ??
                                         null,
                                     )}

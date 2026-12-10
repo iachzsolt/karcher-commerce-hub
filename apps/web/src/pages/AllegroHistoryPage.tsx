@@ -9,7 +9,16 @@ import {
   type ListingStory,
   type StoryEventInput,
 } from '../utils/inventoryRefreshStories'
-import { isActualImport } from '../utils/inventoryStats'
+import {
+  deriveLiveProgress,
+  extractAllegroCounters,
+  extractAllegroFailedListings,
+  extractReconciliationTimeouts,
+  formatCounter,
+  formatPercent,
+  isActualImport,
+  type InventoryCursorLike,
+} from '../utils/inventoryStats'
 import { hasFastPollEligibleHistoryWork, startHistoryPolling } from '../utils/historyPolling'
 import {
   hasActiveHistoryRows,
@@ -154,6 +163,7 @@ type InventoryAutomationPlatformDetails = {
 type InventoryAutomationDetails = {
   version: 1
   platforms: InventoryAutomationPlatformDetails[]
+  cursor?: InventoryCursorLike | null
 }
 
 function formatInventoryFailureAction(action: string) {
@@ -1176,23 +1186,27 @@ function InventoryRefreshHistoryGroup({
               run.importStatus === 'NO_CHANGE')
           ? 'Az Allegro szinkron nem futott le.'
           : null
-  const allegroDetails =
-    run.automationDetails?.platforms.find(
-      (platform) => platform.platform === 'ALLEGRO',
-    ) ?? null
-  const automationMetrics = allegroDetails
+  const allegroCounters = extractAllegroCounters(run.automationDetails)
+  const failedListingsSummary = extractAllegroFailedListings(
+    run.automationDetails,
+  )
+  const reconciliationTimeouts = extractReconciliationTimeouts(
+    run.automationDetails,
+  )
+  const liveProgress = deriveLiveProgress(run.automationDetails)
+  const automationMetrics = allegroCounters
     ? [
-        ['Vizsgált', allegroDetails.totalListings],
-        ['Megkísérelt', allegroDetails.attempted],
-        ['Készlet frissítve', allegroDetails.stockUpdated],
-        ['Aktiválva', allegroDetails.reactivated],
-        ['Lekapcsolva', allegroDetails.autoPaused],
-        ['Változatlan', allegroDetails.unchanged],
-        ['Kihagyva', allegroDetails.skipped],
-        ['Függőben', allegroDetails.pending],
-        ['Sikertelen', allegroDetails.failed],
-        ['Sikeres batch', allegroDetails.successfulBatches],
-        ['Hibás batch', allegroDetails.failedBatches],
+        ['Vizsgált', allegroCounters.totalListings],
+        ['Megkísérelt', allegroCounters.processed],
+        ['Készlet frissítve', allegroCounters.updated],
+        ['Aktiválva', allegroCounters.reactivated],
+        ['Lekapcsolva', allegroCounters.deactivated],
+        ['Változatlan', allegroCounters.unchanged],
+        ['Kihagyva', allegroCounters.skipped],
+        ['Függőben', allegroCounters.pending],
+        ['Sikertelen', allegroCounters.failed],
+        ['Sikeres batch', allegroCounters.successfulBatches],
+        ['Hibás batch', allegroCounters.failedBatches],
       ] as const
     : []
   const isAllegroOnly = run.importStatus === 'ALLEGRO_ONLY'
@@ -1226,7 +1240,7 @@ function InventoryRefreshHistoryGroup({
           </span>
           {isAllegroOnly ? (
             <p className="allegro-history-run-note">
-              Ebben a futásban nincs forrásimport (csak Allegro szinkron).
+              Nincs forrásimport ebben a futásban (csak Allegro szinkron).
             </p>
           ) : (
             <div className="allegro-history-sync-metrics">
@@ -1300,7 +1314,7 @@ function InventoryRefreshHistoryGroup({
               nem volt értelmezhető.
             </p>
           )}
-          {allegroDetails && (
+          {allegroCounters && (
             <>
               <div className="allegro-history-sync-metrics">
                 {automationMetrics.map(([label, value]) => (
@@ -1308,10 +1322,29 @@ function InventoryRefreshHistoryGroup({
                     className="allegro-history-sync-metric"
                     key={label}
                   >
-                    {label}: <strong>{value}</strong>
+                    {label}: <strong>{formatCounter(value)}</strong>
                   </span>
                 ))}
               </div>
+
+              {run.status === 'RUNNING' && (
+                <p className="allegro-history-run-note">
+                  {liveProgress.available &&
+                  liveProgress.totalListings !== null &&
+                  liveProgress.totalListings > 0
+                    ? `Folyamatban: ${formatCounter(liveProgress.handledListings)} / ${formatCounter(liveProgress.totalListings)} ajánlat · batch-ek: ${formatCounter(liveProgress.completedBatches)} / ${formatCounter(liveProgress.totalBatches)} · hátralévő: ${formatCounter(liveProgress.remainingListings)} · ${formatPercent(liveProgress.percent)}. A számlálók a lezárt batch-eket mutatják.`
+                    : 'Folyamatban — a számlálók a lezárt batch-eket mutatják; a folyamatban lévő batch még nem szerepel bennük.'}
+                </p>
+              )}
+
+              {reconciliationTimeouts !== null &&
+                reconciliationTimeouts.count > 0 && (
+                  <p className="allegro-history-run-note">
+                    Egyeztetési időtúllépés (RECONCILIATION_TIMEOUT):{' '}
+                    {reconciliationTimeouts.count} ajánlat egyeztetése
+                    nem zárult le.
+                  </p>
+                )}
 
               {run.error && (
                 <p className="allegro-history-run-error">
@@ -1319,9 +1352,10 @@ function InventoryRefreshHistoryGroup({
                 </p>
               )}
 
-              {allegroDetails.failedListings.items.length > 0 && (
+              {failedListingsSummary !== null &&
+                failedListingsSummary.items.length > 0 && (
                 <div className="allegro-history-failed-listings">
-                  {allegroDetails.failedListings.items.map(
+                  {failedListingsSummary.items.map(
                     (failure, index) => (
                       <article
                         className="allegro-history-failed-listing"
@@ -1333,7 +1367,7 @@ function InventoryRefreshHistoryGroup({
                           </strong>
                           <span>
                             {formatInventoryFailureAction(
-                              failure.action,
+                              failure.action ?? '',
                             )}
                           </span>
                         </div>
@@ -1395,11 +1429,11 @@ function InventoryRefreshHistoryGroup({
                       </article>
                     ),
                   )}
-                  {allegroDetails.failedListings.truncated && (
+                  {failedListingsSummary.truncated && (
                     <p className="allegro-history-run-note">
                       További{' '}
-                      {allegroDetails.failedListings.total -
-                        allegroDetails.failedListings.returned}{' '}
+                      {failedListingsSummary.total -
+                        failedListingsSummary.returned}{' '}
                       hibás ajánlat nincs megjelenítve.
                     </p>
                   )}

@@ -4,11 +4,19 @@ import {
   classifyImportStatus,
   deriveAllegroSyncStatistics,
   deriveImportStatistics,
+  deriveLiveProgress,
   extractAllegroCounters,
+  extractAllegroFailedListings,
+  extractReconciliationTimeouts,
   formatCounter,
+  formatPercent,
   formatUnavailable,
+  hungarianImportStatusLabel,
+  hungarianRunStatusLabel,
   isActualImport,
+  resolveInventoryProgress,
   type AllegroPlatformCounters,
+  type IndependentImportLike,
   type InventoryAutomationDetailsLike,
   type InventoryRunLike,
 } from '../src/utils/inventoryStats.ts'
@@ -368,15 +376,885 @@ void describe('inventory statistics', () => {
         [
           'changedItemCount',
           'configuredSource',
+          'independentImport',
+          'latestAttemptAt',
+          'latestAttemptError',
+          'latestAttemptStatus',
           'latestImportError',
           'lastSnapshotAppliedAt',
           'lastSuccessfulAt',
           'latestImportStatus',
           'latestRun',
           'rowsImported',
+          'rowsNormalizedToZero',
           'snapshotValid',
         ].sort(),
       )
+    })
+  })
+
+  function platformFixture(overrides: Record<string, unknown> = {}) {
+    return {
+      platform: 'ALLEGRO',
+      historyGroupId: 'group-x',
+      transportStatus: 200,
+      totalListings: 0,
+      batchCount: 0,
+      successfulBatches: 0,
+      failedBatches: 0,
+      attempted: 0,
+      stockUpdated: 0,
+      reactivated: 0,
+      autoPaused: 0,
+      unchanged: 0,
+      skipped: 0,
+      pending: 0,
+      failed: 0,
+      skipBreakdown: null,
+      failedListings: { total: 0, returned: 0, truncated: false, items: [] },
+      ...overrides,
+    }
+  }
+
+  function detailsWith(
+    platforms: unknown[],
+    cursor?: unknown,
+  ): InventoryAutomationDetailsLike {
+    return {
+      version: 1,
+      platforms,
+      ...(cursor !== undefined ? { cursor } : {}),
+    } as unknown as InventoryAutomationDetailsLike
+  }
+
+  const fixtureRunDetails = () =>
+    detailsWith([
+      platformFixture({
+        historyGroupId: 'group-7c361214',
+        transportStatus: 200,
+        totalListings: 427,
+        batchCount: 18,
+        successfulBatches: 18,
+        failedBatches: 0,
+        attempted: 238,
+        stockUpdated: 179,
+        reactivated: 1,
+        autoPaused: 2,
+        unchanged: 183,
+        skipped: 85,
+        pending: 0,
+        failed: 0,
+      }),
+    ])
+
+  void describe('ALLEGRO aggregation across accounts', () => {
+    void it('run 7c361214 fixture counters are exact', () => {
+      const counters = extractAllegroCounters(
+        fixtureRunDetails(),
+      ) as AllegroPlatformCounters
+
+      assert.equal(counters.totalListings, 427)
+      assert.equal(counters.batchCount, 18)
+      assert.equal(counters.successfulBatches, 18)
+      assert.equal(counters.failedBatches, 0)
+      assert.equal(counters.processed, 238)
+      assert.equal(counters.updated, 179)
+      assert.equal(counters.reactivated, 1)
+      assert.equal(counters.deactivated, 2)
+      assert.equal(counters.unchanged, 183)
+      assert.equal(counters.skipped, 85)
+      assert.equal(counters.pending, 0)
+      assert.equal(counters.failed, 0)
+    })
+
+    void it('empty 204 first account does not hide substantive accounts', () => {
+      const counters = extractAllegroCounters(
+        detailsWith([
+          platformFixture({ transportStatus: 204, historyGroupId: 'empty' }),
+          platformFixture({
+            historyGroupId: 'group-7c361214',
+            totalListings: 427,
+            batchCount: 18,
+            successfulBatches: 18,
+            attempted: 238,
+            stockUpdated: 179,
+            reactivated: 1,
+            autoPaused: 2,
+            unchanged: 183,
+            skipped: 85,
+          }),
+        ]),
+      ) as AllegroPlatformCounters
+
+      assert.equal(counters.totalListings, 427)
+      assert.equal(counters.batchCount, 18)
+      assert.equal(counters.processed, 238)
+      assert.equal(counters.updated, 179)
+    })
+
+    void it('only empty accounts aggregate to zeros, not unavailable', () => {
+      const counters = extractAllegroCounters(
+        detailsWith([
+          platformFixture({ transportStatus: 204 }),
+          platformFixture({ transportStatus: 204 }),
+        ]),
+      ) as AllegroPlatformCounters
+
+      assert.equal(counters.totalListings, 0)
+      assert.equal(counters.batchCount, 0)
+      assert.equal(counters.processed, 0)
+      assert.equal(counters.failed, 0)
+    })
+
+    void it('sums substantive accounts and ignores other platforms', () => {
+      const counters = extractAllegroCounters(
+        detailsWith([
+          platformFixture({
+            totalListings: 100,
+            batchCount: 4,
+            successfulBatches: 4,
+            attempted: 50,
+            stockUpdated: 30,
+            reactivated: 1,
+            autoPaused: 1,
+            unchanged: 10,
+            skipped: 8,
+            pending: 1,
+            failed: 1,
+          }),
+          platformFixture({
+            platform: 'ARUKERESO',
+            attempted: 999,
+          }),
+          platformFixture({
+            totalListings: 27,
+            batchCount: 2,
+            successfulBatches: 1,
+            failedBatches: 1,
+            attempted: 20,
+            stockUpdated: 10,
+            unchanged: 5,
+            skipped: 4,
+            pending: 2,
+          }),
+        ]),
+      ) as AllegroPlatformCounters
+
+      assert.equal(counters.totalListings, 127)
+      assert.equal(counters.batchCount, 6)
+      assert.equal(counters.successfulBatches, 5)
+      assert.equal(counters.failedBatches, 1)
+      assert.equal(counters.processed, 70)
+      assert.equal(counters.updated, 40)
+      assert.equal(counters.reactivated, 1)
+      assert.equal(counters.deactivated, 1)
+      assert.equal(counters.unchanged, 15)
+      assert.equal(counters.skipped, 12)
+      assert.equal(counters.pending, 3)
+      assert.equal(counters.failed, 1)
+    })
+
+    void it('aggregates failed listings across accounts', () => {
+      const summary = extractAllegroFailedListings(
+        detailsWith([
+          platformFixture({
+            failedListings: {
+              total: 1,
+              returned: 1,
+              truncated: false,
+              items: [{ listingId: 'a', sku: 'SKU-A', action: 'STOCK_UPDATE' }],
+            },
+          }),
+          platformFixture({
+            failedListings: {
+              total: 5,
+              returned: 1,
+              truncated: true,
+              items: [{ listingId: 'b', sku: 'SKU-B', action: 'END' }],
+            },
+          }),
+        ]),
+      )
+
+      assert.equal(summary?.total, 6)
+      assert.equal(summary?.returned, 2)
+      assert.equal(summary?.truncated, true)
+      assert.deepEqual(
+        summary?.items.map((item) => item.sku),
+        ['SKU-A', 'SKU-B'],
+      )
+    })
+  })
+
+  void describe('live progress from cursor', () => {
+    const runningCursor = {
+      version: 1,
+      runId: 'run-live',
+      connectionId: 'conn-1',
+      phase: 'AUTOMATION',
+      planIndex: 0,
+      plans: [
+        {
+          kind: 'ALLEGRO',
+          accountId: 'acc-1',
+          historyGroupId: 'group-live',
+          batches: [
+            ['l1', 'l2', 'l3'],
+            ['l4', 'l5', 'l6'],
+          ],
+          batchIndex: 1,
+          completedListingIds: ['l4', 'l4', 'l5', 'lX'],
+          partial: {
+            pendingListingIds: ['l6', 'l6'],
+            results: [],
+            summary: { attempted: 99, stockUpdated: 99 },
+          },
+          completedBatches: [
+            {
+              batchNumber: 1,
+              listingCount: 3,
+              ok: true,
+              status: 200,
+              details: { results: [] },
+            },
+          ],
+          skippedReason: null,
+        },
+      ],
+    }
+
+    void it('derives handled from completed batches plus unique current batch', () => {
+      const progress = deriveLiveProgress(
+        detailsWith(
+          [
+            platformFixture({
+              totalListings: 6,
+              batchCount: 2,
+              successfulBatches: 1,
+              attempted: 3,
+              stockUpdated: 2,
+              unchanged: 1,
+              pending: 2,
+            }),
+          ],
+          runningCursor,
+        ),
+      )
+
+      assert.equal(progress.available, true)
+      assert.equal(progress.final, false)
+      assert.equal(progress.phase, 'AUTOMATION')
+      assert.equal(progress.totalListings, 6)
+      assert.equal(progress.completedListings, 3)
+      assert.equal(progress.currentBatchHandled, 2)
+      assert.equal(progress.handledListings, 5)
+      assert.equal(progress.remainingListings, 1)
+      assert.equal(progress.completedBatches, 1)
+      assert.equal(progress.totalBatches, 2)
+      assert.equal(progress.percent, 83.3)
+      assert.equal(progress.pendingListings, 1)
+    })
+
+    void it('platform counters stay completed-only and never add cursor partial', () => {
+      const detailsValue = detailsWith(
+        [
+          platformFixture({
+            totalListings: 6,
+            batchCount: 2,
+            successfulBatches: 1,
+            attempted: 3,
+            stockUpdated: 2,
+            unchanged: 1,
+            pending: 2,
+          }),
+        ],
+        runningCursor,
+      )
+      const counters = extractAllegroCounters(
+        detailsValue,
+      ) as AllegroPlatformCounters
+      const progress = deriveLiveProgress(detailsValue)
+
+      assert.equal(counters.processed, 3)
+      assert.equal(counters.updated, 2)
+      assert.equal(counters.pending, 2)
+      assert.equal(progress.pendingListings, 1)
+    })
+
+    void it('handles multi-plan, unsupported and empty plans', () => {
+      const progress = deriveLiveProgress(
+        detailsWith([], {
+          version: 1,
+          phase: 'AUTOMATION',
+          planIndex: 1,
+          plans: [
+            {
+              kind: 'ALLEGRO',
+              accountId: 'acc-1',
+              batches: [['a', 'b']],
+              batchIndex: 1,
+              completedListingIds: [],
+              partial: { pendingListingIds: [], results: [] },
+              completedBatches: [
+                { batchNumber: 1, listingCount: 2, ok: true, status: 200 },
+              ],
+              skippedReason: null,
+            },
+            {
+              kind: 'UNSUPPORTED',
+              platformCode: 'OTHER',
+              accountId: 'acc-x',
+            },
+            {
+              kind: 'ALLEGRO',
+              accountId: 'acc-2',
+              batches: [
+                ['c', 'd', 'e'],
+                ['f'],
+              ],
+              batchIndex: 0,
+              completedListingIds: ['c'],
+              partial: { pendingListingIds: [], results: [] },
+              completedBatches: [],
+              skippedReason: null,
+            },
+            {
+              kind: 'ALLEGRO',
+              accountId: 'acc-3',
+              batches: [],
+              batchIndex: 0,
+              completedListingIds: [],
+              partial: { pendingListingIds: [], results: [] },
+              completedBatches: [],
+              skippedReason: 'NO_AUTO_STOCK_SYNC_LISTINGS',
+            },
+          ],
+        }),
+      )
+
+      assert.equal(progress.totalListings, 6)
+      assert.equal(progress.completedListings, 2)
+      assert.equal(progress.currentBatchHandled, 1)
+      assert.equal(progress.handledListings, 3)
+      assert.equal(progress.remainingListings, 3)
+      assert.equal(progress.completedBatches, 1)
+      assert.equal(progress.totalBatches, 3)
+      assert.equal(progress.percent, 50)
+    })
+
+    void it('empty plans yield zero totals and unavailable percent', () => {
+      const progress = deriveLiveProgress(
+        detailsWith([], { version: 1, phase: 'AUTOMATION', plans: [] }),
+      )
+
+      assert.equal(progress.available, true)
+      assert.equal(progress.totalListings, 0)
+      assert.equal(progress.handledListings, 0)
+      assert.equal(progress.remainingListings, 0)
+      assert.equal(progress.completedBatches, 0)
+      assert.equal(progress.totalBatches, 0)
+      assert.equal(progress.percent, null)
+    })
+
+    void it('completed run without cursor has no live progress but final progress', () => {
+      const completedRun = run({
+        id: '7c361214-run',
+        status: 'COMPLETED',
+        importStatus: 'ALLEGRO_ONLY',
+        automationDetails: fixtureRunDetails(),
+      })
+
+      const live = deriveLiveProgress(fixtureRunDetails())
+      assert.equal(live.available, false)
+      assert.equal(live.totalListings, null)
+      assert.equal(live.percent, null)
+
+      const stats = deriveAllegroSyncStatistics(
+        null,
+        completedRun,
+        completedRun,
+      )
+      assert.equal(stats.liveProgress.available, false)
+      assert.equal(stats.progress.available, true)
+      assert.equal(stats.progress.final, true)
+      assert.equal(stats.progress.totalListings, 427)
+      assert.equal(stats.progress.handledListings, 427)
+      assert.equal(stats.progress.remainingListings, 0)
+      assert.equal(stats.progress.completedBatches, 18)
+      assert.equal(stats.progress.totalBatches, 18)
+      assert.equal(stats.progress.percent, 100)
+      assert.equal(stats.counters?.totalListings, 427)
+    })
+  })
+
+  void describe('RECONCILIATION_TIMEOUT visibility', () => {
+    void it('surfaces cursor partial timeouts without touching counters', () => {
+      const detailsValue = detailsWith(
+        [platformFixture({ failed: 0, pending: 0 })],
+        {
+          version: 1,
+          phase: 'AUTOMATION',
+          plans: [
+            {
+              kind: 'ALLEGRO',
+              accountId: 'acc-1',
+              batches: [['l9']],
+              batchIndex: 0,
+              completedListingIds: ['l9'],
+              partial: {
+                pendingListingIds: [],
+                results: [
+                  {
+                    listingId: 'l9',
+                    sku: 'SKU-9',
+                    action: 'STOCK_UPDATE',
+                    status: 'RECONCILIATION_TIMEOUT',
+                    reason: 'PENDING_TIMEOUT',
+                  },
+                ],
+              },
+              completedBatches: [],
+              skippedReason: null,
+            },
+          ],
+        },
+      )
+
+      const timeouts = extractReconciliationTimeouts(detailsValue)
+      const counters = extractAllegroCounters(
+        detailsValue,
+      ) as AllegroPlatformCounters
+
+      assert.equal(timeouts?.count, 1)
+      assert.equal(timeouts?.listings[0]?.listingId, 'l9')
+      assert.equal(timeouts?.listings[0]?.sku, 'SKU-9')
+      assert.equal(counters.failed, 0)
+      assert.equal(counters.pending, 0)
+    })
+
+    void it('surfaces timeouts from failedListings on completed runs', () => {
+      const timeouts = extractReconciliationTimeouts(
+        detailsWith([
+          platformFixture({
+            failedListings: {
+              total: 1,
+              returned: 1,
+              truncated: false,
+              items: [
+                {
+                  listingId: 'l7',
+                  sku: 'SKU-7',
+                  action: 'STOCK_UPDATE',
+                  taskStatus: 'RECONCILIATION_TIMEOUT',
+                  taskMessage: 'RECONCILIATION_TIMEOUT',
+                },
+              ],
+            },
+          }),
+        ]),
+      )
+
+      assert.equal(timeouts?.count, 1)
+      assert.equal(timeouts?.listings[0]?.sku, 'SKU-7')
+    })
+
+    void it('dedupes the same timeout across detailed sources', () => {
+      const timeouts = extractReconciliationTimeouts(
+        detailsWith(
+          [
+            platformFixture({
+              failedListings: {
+                total: 1,
+                returned: 1,
+                truncated: false,
+                items: [
+                  {
+                    listingId: 'l9',
+                    sku: 'SKU-9',
+                    action: 'STOCK_UPDATE',
+                    taskStatus: 'RECONCILIATION_TIMEOUT',
+                  },
+                ],
+              },
+            }),
+          ],
+          {
+            version: 1,
+            plans: [
+              {
+                kind: 'ALLEGRO',
+                accountId: 'acc-1',
+                batches: [['l9']],
+                batchIndex: 1,
+                completedListingIds: [],
+                partial: { pendingListingIds: [], results: [] },
+                completedBatches: [
+                  {
+                    batchNumber: 1,
+                    listingCount: 1,
+                    ok: true,
+                    status: 200,
+                    details: {
+                      results: [
+                        {
+                          listingId: 'l9',
+                          action: 'STOCK_UPDATE',
+                          status: 'RECONCILIATION_TIMEOUT',
+                          reason: 'PENDING_TIMEOUT',
+                        },
+                      ],
+                    },
+                  },
+                ],
+                skippedReason: null,
+              },
+            ],
+          },
+        ),
+      )
+
+      assert.equal(timeouts?.count, 1)
+    })
+
+    void it('returns zero when details exist without timeouts and null without details', () => {
+      assert.equal(
+        extractReconciliationTimeouts(fixtureRunDetails())?.count,
+        0,
+      )
+      assert.equal(extractReconciliationTimeouts(null), null)
+      assert.equal(extractReconciliationTimeouts(detailsWith([])), null)
+    })
+  })
+
+  void describe('independent import statistics', () => {
+    const connection = {
+      sourceType: 'GOOGLE_SHEETS',
+      lastSuccessfulAt: '2026-11-08T09:00:00.000Z',
+      lastError: null,
+    }
+
+    const independent = (
+      overrides: Partial<IndependentImportLike> = {},
+    ): IndependentImportLike => ({
+      id: 'import-1',
+      status: 'SUCCESS',
+      rowsImported: 120,
+      rowsNormalizedToZero: 7,
+      changedItemCount: 5,
+      error: null,
+      startedAt: '2026-11-09T10:00:00.000Z',
+      finishedAt: '2026-11-09T10:05:00.000Z',
+      ...overrides,
+    })
+
+    void it('ALLEGRO_ONLY latest attempt does not mask the independent import', () => {
+      const stats = deriveImportStatistics(
+        connection,
+        { sheetName: 'Készlet' },
+        run({
+          status: 'COMPLETED',
+          importStatus: 'ALLEGRO_ONLY',
+          rowsImported: 0,
+          changedItemCount: 0,
+          error: null,
+          finishedAt: '2026-11-09T11:00:00.000Z',
+        }),
+        independent(),
+      )
+
+      assert.equal(stats.rowsImported, 120)
+      assert.equal(stats.rowsNormalizedToZero, 7)
+      assert.equal(stats.changedItemCount, 5)
+      assert.equal(stats.latestImportStatus, 'SUCCESS')
+      assert.equal(stats.latestImportError, null)
+      assert.equal(
+        stats.lastSnapshotAppliedAt,
+        '2026-11-09T10:05:00.000Z',
+      )
+      assert.equal(stats.latestAttemptStatus, 'COMPLETED')
+      assert.equal(stats.latestAttemptAt, '2026-11-09T11:00:00.000Z')
+      assert.equal(stats.latestAttemptError, null)
+      assert.equal(stats.independentImport?.rowsImported, 120)
+      assert.equal(stats.snapshotValid, true)
+    })
+
+    void it('reads the independent import attached to the latest run', () => {
+      const stats = deriveImportStatistics(
+        connection,
+        null,
+        run({
+          status: 'COMPLETED',
+          importStatus: 'ALLEGRO_ONLY',
+          rowsImported: 0,
+          changedItemCount: 0,
+          latestImportRun: independent(),
+        }),
+      )
+
+      assert.equal(stats.rowsImported, 120)
+      assert.equal(stats.rowsNormalizedToZero, 7)
+      assert.equal(stats.latestImportStatus, 'SUCCESS')
+    })
+
+    void it('NO_CHANGE independent import keeps rows and applied snapshot time', () => {
+      const stats = deriveImportStatistics(
+        connection,
+        null,
+        run({ status: 'COMPLETED', importStatus: 'ALLEGRO_ONLY' }),
+        independent({
+          status: 'NO_CHANGE',
+          changedItemCount: 0,
+          finishedAt: '2026-11-10T10:05:00.000Z',
+        }),
+      )
+
+      assert.equal(stats.latestImportStatus, 'NO_CHANGE')
+      assert.equal(stats.rowsImported, 120)
+      assert.equal(stats.changedItemCount, 0)
+      assert.equal(
+        stats.lastSnapshotAppliedAt,
+        '2026-11-10T10:05:00.000Z',
+      )
+      assert.equal(stats.snapshotValid, true)
+    })
+
+    void it('FAILED independent import surfaces its error and keeps older snapshot valid', () => {
+      const stats = deriveImportStatistics(
+        connection,
+        null,
+        run({ status: 'COMPLETED', importStatus: 'ALLEGRO_ONLY' }),
+        independent({
+          status: 'FAILED',
+          rowsImported: 0,
+          rowsNormalizedToZero: 3,
+          changedItemCount: 0,
+          error: 'Forrás nem olvasható',
+          finishedAt: '2026-11-10T10:05:00.000Z',
+        }),
+      )
+
+      assert.equal(stats.latestImportStatus, 'FAILED')
+      assert.equal(stats.latestImportError, 'Forrás nem olvasható')
+      assert.equal(stats.rowsImported, 0)
+      assert.equal(stats.rowsNormalizedToZero, 3)
+      assert.equal(stats.lastSnapshotAppliedAt, null)
+      assert.equal(stats.snapshotValid, true)
+    })
+
+    void it('RUNNING independent import exposes no fabricated numbers', () => {
+      const stats = deriveImportStatistics(
+        connection,
+        null,
+        run({ status: 'COMPLETED', importStatus: 'ALLEGRO_ONLY' }),
+        independent({ status: 'RUNNING', rowsImported: 0 }),
+      )
+
+      assert.equal(stats.latestImportStatus, 'RUNNING')
+      assert.equal(stats.rowsImported, null)
+      assert.equal(stats.rowsNormalizedToZero, null)
+      assert.equal(stats.changedItemCount, null)
+    })
+
+    void it('ALLEGRO_ONLY without independent import is unavailable, attempt error separate', () => {
+      const stats = deriveImportStatistics(
+        connection,
+        null,
+        run({
+          status: 'FAILED',
+          importStatus: 'ALLEGRO_ONLY',
+          rowsImported: 0,
+          changedItemCount: 0,
+          error: 'Allegro szinkron hiba',
+        }),
+      )
+
+      assert.equal(stats.rowsImported, null)
+      assert.equal(stats.changedItemCount, null)
+      assert.equal(stats.rowsNormalizedToZero, null)
+      assert.equal(stats.latestImportStatus, null)
+      assert.equal(stats.latestImportError, null)
+      assert.equal(stats.latestAttemptStatus, 'FAILED')
+      assert.equal(stats.latestAttemptError, 'Allegro szinkron hiba')
+    })
+
+    void it('historical combined run keeps legacy import fields', () => {
+      const stats = deriveImportStatistics(
+        connection,
+        null,
+        run({
+          status: 'COMPLETED',
+          importStatus: 'SUCCESS',
+          rowsImported: 120,
+          rowsNormalizedToZero: 9,
+          changedItemCount: 5,
+          finishedAt: '2026-11-09T11:00:00.000Z',
+        }),
+      )
+
+      assert.equal(stats.rowsImported, 120)
+      assert.equal(stats.rowsNormalizedToZero, 9)
+      assert.equal(stats.changedItemCount, 5)
+      assert.equal(stats.latestImportStatus, 'SUCCESS')
+      assert.equal(stats.latestAttemptError, null)
+    })
+
+    void it('missing statistics stay unavailable in the new fields too', () => {
+      const stats = deriveImportStatistics(
+        { sourceType: 'GOOGLE_SHEETS', lastSuccessfulAt: null, lastError: null },
+        null,
+        null,
+      )
+
+      assert.equal(stats.rowsNormalizedToZero, null)
+      assert.equal(stats.latestAttemptStatus, null)
+      assert.equal(stats.latestAttemptAt, null)
+      assert.equal(stats.latestAttemptError, null)
+      assert.equal(stats.independentImport, null)
+    })
+  })
+
+  void describe('reload and resume display logic', () => {
+    const liveDetails = detailsWith(
+      [platformFixture({ attempted: 3 })],
+      {
+        version: 1,
+        phase: 'AUTOMATION',
+        plans: [
+          {
+            kind: 'ALLEGRO',
+            accountId: 'acc-1',
+            batches: [
+              ['l1', 'l2', 'l3'],
+              ['l4', 'l5', 'l6'],
+            ],
+            batchIndex: 1,
+            completedListingIds: ['l4', 'l5'],
+            partial: { pendingListingIds: ['l6'], results: [] },
+            completedBatches: [
+              { batchNumber: 1, listingCount: 3, ok: true, status: 200 },
+            ],
+            skippedReason: null,
+          },
+        ],
+      },
+    )
+
+    void it('after reload the latest RUNNING cursor drives progress', () => {
+      const running = run({
+        status: 'RUNNING',
+        importStatus: 'ALLEGRO_ONLY',
+        automationDetails: liveDetails,
+      })
+      const stats = deriveAllegroSyncStatistics(null, running, null)
+      const progress = resolveInventoryProgress(null, stats)
+
+      assert.equal(progress.available, true)
+      assert.equal(progress.totalListings, 6)
+      assert.equal(progress.handledListings, 5)
+      assert.equal(progress.remainingListings, 1)
+    })
+
+    void it('a fresher local cursor wins over stale statistics', () => {
+      const running = run({
+        status: 'RUNNING',
+        importStatus: 'ALLEGRO_ONLY',
+        automationDetails: liveDetails,
+      })
+      const stats = deriveAllegroSyncStatistics(null, running, null)
+      const localJson = JSON.stringify({
+        version: 1,
+        platforms: [],
+        cursor: {
+          version: 1,
+          phase: 'AUTOMATION',
+          plans: [
+            {
+              kind: 'ALLEGRO',
+              accountId: 'acc-1',
+              batches: [['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']],
+              batchIndex: 0,
+              completedListingIds: ['a'],
+              partial: { pendingListingIds: [], results: [] },
+              completedBatches: [],
+              skippedReason: null,
+            },
+          ],
+        },
+      })
+
+      const progress = resolveInventoryProgress(
+        { automationDetailsJson: localJson },
+        stats,
+      )
+
+      assert.equal(progress.totalListings, 10)
+      assert.equal(progress.handledListings, 1)
+      assert.equal(progress.remainingListings, 9)
+    })
+
+    void it('a local stub without persisted details falls back to statistics', () => {
+      const running = run({
+        status: 'RUNNING',
+        importStatus: 'ALLEGRO_ONLY',
+        automationDetails: liveDetails,
+      })
+      const stats = deriveAllegroSyncStatistics(null, running, null)
+      const progress = resolveInventoryProgress(
+        { automationDetailsJson: null },
+        stats,
+      )
+
+      assert.equal(progress.totalListings, 6)
+      assert.equal(progress.handledListings, 5)
+    })
+
+    void it('completed statistics resolve to final progress after reload', () => {
+      const completedRun = run({
+        status: 'COMPLETED',
+        automationDetails: fixtureRunDetails(),
+      })
+      const stats = deriveAllegroSyncStatistics(
+        null,
+        completedRun,
+        completedRun,
+      )
+      const progress = resolveInventoryProgress(
+        { automationDetailsJson: '{"version":1,"platforms":[]}' },
+        stats,
+      )
+
+      assert.equal(progress.final, true)
+      assert.equal(progress.percent, 100)
+      assert.equal(progress.handledListings, 427)
+    })
+  })
+
+  void describe('Hungarian status and percent labels', () => {
+    void it('maps run statuses to Hungarian labels', () => {
+      assert.equal(hungarianRunStatusLabel('RUNNING'), 'Folyamatban')
+      assert.equal(hungarianRunStatusLabel('COMPLETED'), 'Befejeződött')
+      assert.equal(
+        hungarianRunStatusLabel('READY_WITH_WARNINGS'),
+        'Figyelmeztetés',
+      )
+      assert.equal(hungarianRunStatusLabel('FAILED'), 'Sikertelen')
+      assert.equal(hungarianRunStatusLabel(null), '—')
+    })
+
+    void it('maps import statuses to Hungarian labels', () => {
+      assert.equal(hungarianImportStatusLabel('SUCCESS'), 'Sikeres')
+      assert.equal(
+        hungarianImportStatusLabel('NO_CHANGE'),
+        'Nincs változás',
+      )
+      assert.equal(hungarianImportStatusLabel('FAILED'), 'Sikertelen')
+      assert.equal(hungarianImportStatusLabel(null), '—')
+    })
+
+    void it('formats percent with Hungarian decimal comma', () => {
+      assert.equal(formatPercent(83.3), '83,3%')
+      assert.equal(formatPercent(100), '100%')
+      assert.equal(formatPercent(null), '—')
     })
   })
 })

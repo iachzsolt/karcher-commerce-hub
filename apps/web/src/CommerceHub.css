@@ -9617,3 +9617,80 @@ input:checked + span::after {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.manual-inventory-refresh-panel {
+  padding: 20px;
+  border: 1px solid #dedede;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.04);
+}
+
+.manual-inventory-refresh-status {
+  margin-top: 14px;
+  font-size: 13px;
+}
+
+.manual-inventory-refresh-progress {
+  margin-top: 14px;
+}
+
+.manual-inventory-refresh-progress-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.manual-inventory-refresh-progress-top strong {
+  font-size: 13px;
+}
+
+.manual-inventory-refresh-progress-top span {
+  color: #555555;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.manual-inventory-refresh-progress-bar {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #f0f0f0;
+}
+
+.manual-inventory-refresh-progress-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #ffee00;
+  transition: width 200ms ease;
+}
+
+.manual-inventory-refresh-progress p {
+  margin: 8px 0 0;
+  color: #666666;
+  font-size: 11px;
+}
+
+.manual-inventory-refresh-technical {
+  margin-top: 10px;
+  color: #777777;
+  font-size: 11px;
+}
+
+.manual-inventory-refresh-timeouts {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border: 1px solid #e8d9a0;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #6b5500;
+  font-size: 12px;
+}
+
+.manual-inventory-refresh-timeouts p {
+  margin: 6px 0 0;
+}

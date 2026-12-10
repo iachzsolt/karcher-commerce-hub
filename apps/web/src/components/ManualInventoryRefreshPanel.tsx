@@ -15,6 +15,9 @@ import { createInventoryRefreshLoop } from '../utils/manualInventoryRefreshLoop'
 import {
   deriveAllegroSyncStatistics,
   formatCounter,
+  formatPercent,
+  hungarianRunStatusLabel,
+  resolveInventoryProgress,
   type AllegroSyncStatistics,
   type InventoryRunLike,
 } from '../utils/inventoryStats'
@@ -120,6 +123,69 @@ function ManualInventoryRefreshPanel() {
     fullRefreshLoop.current = null
   }, [])
 
+  const loadAllegroStats = useCallback(
+    async () => {
+      if (!selectedConnectionId) {
+        setAllegroStats(null)
+        return
+      }
+
+      setAllegroStatsLoading(true)
+
+      try {
+        const connection =
+          connections.find(
+            ({ connection }) => connection.id === selectedConnectionId,
+          )
+
+        const response =
+          await fetch(`${API_BASE_URL}/allegro/inventory-refresh-runs`)
+
+        const result =
+          (await response
+            .json()
+            .catch(() => null)) as
+          | {
+              status: string
+              runs: InventoryRunLike[]
+            }
+          | null
+
+        if (result === null || result.status !== 'ok') {
+          setAllegroStats(null)
+          return
+        }
+
+        const runs = result.runs
+          .filter(
+            (run) => run.connectionId === selectedConnectionId,
+          )
+          .sort(
+            (left, right) =>
+              new Date(right.startedAt ?? 0).getTime() -
+              new Date(left.startedAt ?? 0).getTime(),
+          )
+
+        const latestAttempted = runs[0] ?? null
+        const latestCompleted =
+          runs.find((run) => run.status === 'COMPLETED') ?? null
+
+        setAllegroStats(
+          deriveAllegroSyncStatistics(
+            connection?.connection.lastSuccessfulAt ?? null,
+            latestAttempted,
+            latestCompleted,
+          ),
+        )
+      } catch {
+        setAllegroStats(null)
+      } finally {
+        setAllegroStatsLoading(false)
+      }
+    },
+    [selectedConnectionId, connections],
+  )
+
   function stopFullRefreshLoop() {
     fullRefreshLoop.current?.stop()
     fullRefreshLoop.current = null
@@ -139,7 +205,10 @@ function ManualInventoryRefreshPanel() {
         setFullRefreshRun(run)
         // A confirmed observation clears any stale uncertainty banner.
         setError(null)
-        if (isTerminalInventoryRun(run)) setFullRefreshActive(false)
+        if (isTerminalInventoryRun(run)) {
+          setFullRefreshActive(false)
+          void loadAllegroStats()
+        }
       },
       onError: message => setError(message),
     })
@@ -157,6 +226,7 @@ function ManualInventoryRefreshPanel() {
       setFullRefreshRun(run)
       if (isTerminalInventoryRun(run)) {
         setFullRefreshActive(false)
+        void loadAllegroStats()
         return
       }
       // The run is RUNNING: drive it with bounded advance slices.
@@ -165,7 +235,7 @@ function ManualInventoryRefreshPanel() {
       const message =
         error instanceof Error
           ? error.message
-          : 'A teljes készletfrissítés eredménye nem ismert.'
+          : 'A készletszinkronizáció eredménye nem ismert.'
 
       if (fullRefresh.current.active === null) {
         // Definitive rejection: no run was created, so a new start is safe.
@@ -197,6 +267,7 @@ function ManualInventoryRefreshPanel() {
       if (isTerminalInventoryRun(run)) {
         setFullRefreshActive(false)
         stopFullRefreshLoop()
+        void loadAllegroStats()
         return
       }
       // Still RUNNING: resume driving if the loop had stopped earlier.
@@ -303,78 +374,26 @@ function ManualInventoryRefreshPanel() {
     void loadConnections()
   }, [])
 
-  const loadAllegroStats = useCallback(
-    async () => {
-      if (!selectedConnectionId) {
-        setAllegroStats(null)
-        return
-      }
-
-      setAllegroStatsLoading(true)
-
-      try {
-        const connection =
-          connections.find(
-            ({ connection }) => connection.id === selectedConnectionId,
-          )
-
-        const response =
-          await fetch(`${API_BASE_URL}/allegro/inventory-refresh-runs`)
-
-        const result =
-          (await response
-            .json()
-            .catch(() => null)) as
-          | {
-              status: string
-              runs: InventoryRunLike[]
-            }
-          | null
-
-        if (result === null || result.status !== 'ok') {
-          setAllegroStats(null)
-          return
-        }
-
-        const runs = result.runs
-          .filter(
-            (run) => run.connectionId === selectedConnectionId,
-          )
-          .sort(
-            (left, right) =>
-              new Date(right.startedAt ?? 0).getTime() -
-              new Date(left.startedAt ?? 0).getTime(),
-          )
-
-        const latestAttempted = runs[0] ?? null
-        const latestCompleted =
-          runs.find((run) => run.status === 'COMPLETED') ?? null
-
-        setAllegroStats(
-          deriveAllegroSyncStatistics(
-            connection?.connection.lastSuccessfulAt ?? null,
-            latestAttempted,
-            latestCompleted,
-          ),
-        )
-      } catch {
-        setAllegroStats(null)
-      } finally {
-        setAllegroStatsLoading(false)
-      }
-    },
-    [selectedConnectionId, connections],
-  )
-
   useEffect(() => {
     void loadAllegroStats()
   }, [loadAllegroStats])
+
+  const displayProgress = resolveInventoryProgress(
+    fullRefreshRun,
+    allegroStats,
+  )
+  const countersToShow =
+    allegroStats?.attemptCounters ?? allegroStats?.counters ?? null
+  const reconciliationTimeouts =
+    allegroStats?.reconciliationTimeouts ?? null
+  const isRunningAttempt =
+    fullRefreshActive || allegroStats?.status === 'RUNNING'
 
   if (loading) {
     return (
       <div className="hub-empty-state">
         <strong>
-          Készletfrissítés betöltése…
+          Készletszinkronizáció betöltése…
         </strong>
       </div>
     )
@@ -441,24 +460,85 @@ function ManualInventoryRefreshPanel() {
           }}
         >
             {fullRefreshBusy
-              ? 'Indítás...'
-              : 'Allegro készletek frissítése'}
+              ? 'Indítás…'
+              : fullRefreshActive
+                ? 'Készletszinkronizáció folyamatban…'
+                : 'Készletszinkronizáció indítása'}
         </button>
-
-        {fullRefreshRun && (
-          <span className="manual-inventory-refresh-run-id">
-            Futás: {fullRefreshRun.runId}
-          </span>
-        )}
       </div>
 
       {fullRefreshRun && (
         <div role="status" className="manual-inventory-refresh-status">
-          Teljes készletfrissítés: {fullRefreshRun.runId} — {fullRefreshRun.status}
-          {fullRefreshActive && <span> · A frissítés automatikusan folytatódik.</span>}
-          {fullRefreshRun.finishedAt && <span> · Befejezve: {fullRefreshRun.finishedAt} · Forrásváltozás: {fullRefreshRun.changedItemCount ?? 0}. Az Allegro eredménye és a függő műveletek az Előzményekben láthatók.</span>}
+          <strong>
+            {hungarianRunStatusLabel(fullRefreshRun.status)}
+          </strong>
+          {fullRefreshActive && <span> · A készletszinkronizáció automatikusan folytatódik.</span>}
+          {fullRefreshRun.finishedAt && (
+            <span>
+              {' '}· Befejezve: {formatDate(fullRefreshRun.finishedAt)}. Az
+              Allegro eredménye és a függő műveletek az Előzményekben
+              láthatók.
+            </span>
+          )}
           {fullRefreshRun.error && <p>{fullRefreshRun.error}</p>}
-          {fullRefreshActive && <button type="button" disabled={fullRefreshBusy} onClick={() => void observeFullRefresh()}>Készletfrissítés folytatása</button>}
+          {fullRefreshActive && (
+            <button
+              type="button"
+              className="hub-secondary-button"
+              disabled={fullRefreshBusy}
+              onClick={() => void observeFullRefresh()}
+            >
+              Készletszinkronizáció folytatása
+            </button>
+          )}
+          <details className="manual-inventory-refresh-technical">
+            <summary>Technikai részletek</summary>
+            <p>Futás azonosító: {fullRefreshRun.runId}</p>
+          </details>
+        </div>
+      )}
+
+      {displayProgress.available && (
+        <div className="manual-inventory-refresh-progress">
+          {displayProgress.totalListings !== null &&
+          displayProgress.totalListings > 0 ? (
+            <>
+              <div className="manual-inventory-refresh-progress-top">
+                <strong>
+                  Haladás:{' '}
+                  {formatCounter(displayProgress.handledListings)} /{' '}
+                  {formatCounter(displayProgress.totalListings)} ajánlat
+                </strong>
+                <span>{formatPercent(displayProgress.percent)}</span>
+              </div>
+              <div
+                className="manual-inventory-refresh-progress-bar"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(displayProgress.percent ?? 0)}
+                aria-label="Készletszinkronizáció haladása"
+              >
+                <span
+                  style={{
+                    width: `${displayProgress.percent ?? 0}%`,
+                  }}
+                />
+              </div>
+              <p>
+                Batch-ek:{' '}
+                {formatCounter(displayProgress.completedBatches)} /{' '}
+                {formatCounter(displayProgress.totalBatches)}
+                {' '}· Hátralévő ajánlatok:{' '}
+                {formatCounter(displayProgress.remainingListings)}
+                {displayProgress.pendingListings !== null &&
+                  displayProgress.pendingListings > 0 &&
+                  ` · Függőben az aktuális batch-ben: ${displayProgress.pendingListings}`}
+              </p>
+            </>
+          ) : (
+            <p>Nincs feldolgozandó ajánlat ebben a futásban.</p>
+          )}
         </div>
       )}
 
@@ -466,8 +546,14 @@ function ManualInventoryRefreshPanel() {
         <section className="manual-inventory-refresh-statistics">
           <div className="hub-section-heading">
             <div>
-              <h4>Készletfrissítés — estatisztika</h4>
+              <h4>Készletszinkronizáció — statisztika</h4>
               {allegroStatsLoading && <span> · Betöltés…</span>}
+              {isRunningAttempt && countersToShow !== null && (
+                <p>
+                  A számlálók az aktuális futás lezárt batch-eit
+                  tükrözik.
+                </p>
+              )}
             </div>
           </div>
 
@@ -496,26 +582,20 @@ function ManualInventoryRefreshPanel() {
               </strong>
             </div>
 
-            {allegroStats?.lastSnapshotIdentity && (
-              <div>
-                <span>
-                  Pillanatképet alkalmazó futás
-                </span>
-
-                <strong>
-                  {allegroStats.lastSnapshotIdentity}
-                </strong>
-              </div>
-            )}
-
             <div>
               <span>
                 Legutóbbi kísérlet
               </span>
 
               <strong>
-                {allegroStats?.status ?? '—'}
+                {hungarianRunStatusLabel(allegroStats?.status ?? null)}
               </strong>
+
+              {allegroStats?.lastAttemptedAt && (
+                <small>
+                  {formatDate(allegroStats.lastAttemptedAt)}
+                </small>
+              )}
 
               {allegroStats !== null && allegroStats.error !== null && (
                 <p>{allegroStats.error}</p>
@@ -523,7 +603,7 @@ function ManualInventoryRefreshPanel() {
             </div>
           </div>
 
-          {allegroStats !== null && allegroStats.counters !== null && (
+          {countersToShow !== null && (
             <div className="connection-metrics-grid">
               <div>
                 <span>
@@ -531,7 +611,7 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.processed)}
+                  {formatCounter(countersToShow.processed)}
                 </strong>
               </div>
 
@@ -541,7 +621,7 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.updated)}
+                  {formatCounter(countersToShow.updated)}
                 </strong>
               </div>
 
@@ -551,7 +631,7 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.reactivated)}
+                  {formatCounter(countersToShow.reactivated)}
                 </strong>
               </div>
 
@@ -561,7 +641,7 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.deactivated)}
+                  {formatCounter(countersToShow.deactivated)}
                 </strong>
               </div>
 
@@ -571,7 +651,7 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.unchanged)}
+                  {formatCounter(countersToShow.unchanged)}
                 </strong>
               </div>
 
@@ -581,7 +661,7 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.skipped)}
+                  {formatCounter(countersToShow.skipped)}
                 </strong>
               </div>
 
@@ -591,7 +671,7 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.pending)}
+                  {formatCounter(countersToShow.pending)}
                 </strong>
               </div>
 
@@ -601,10 +681,53 @@ function ManualInventoryRefreshPanel() {
                 </span>
 
                 <strong>
-                  {formatCounter(allegroStats.counters.failed)}
+                  {formatCounter(countersToShow.failed)}
                 </strong>
               </div>
             </div>
+          )}
+
+          {reconciliationTimeouts !== null &&
+            reconciliationTimeouts.count > 0 && (
+              <div className="manual-inventory-refresh-timeouts">
+                <strong>
+                  Egyeztetési időtúllépés (RECONCILIATION_TIMEOUT):{' '}
+                  {reconciliationTimeouts.count} ajánlat
+                </strong>
+                <p>
+                  Az Allegro-válasz egyeztetése időtúllépés miatt nem
+                  zárult le; ezek nem sikeresek.
+                </p>
+                <details className="manual-inventory-refresh-technical">
+                  <summary>Érintett ajánlatok</summary>
+                  <ul>
+                    {reconciliationTimeouts.listings.map(
+                      (item, index) => (
+                        <li
+                          key={
+                            item.listingId ??
+                            item.sku ??
+                            `timeout-${index}`
+                          }
+                        >
+                          {item.sku ?? '—'}
+                          {item.listingId && ` · ${item.listingId}`}
+                        </li>
+                      ),
+                    )}
+                  </ul>
+                </details>
+              </div>
+            )}
+
+          {allegroStats?.lastSnapshotIdentity && (
+            <details className="manual-inventory-refresh-technical">
+              <summary>Technikai részletek</summary>
+              <p>
+                Pillanatképet alkalmazó futás:{' '}
+                {allegroStats.lastSnapshotIdentity}
+              </p>
+            </details>
           )}
         </section>
       )}
