@@ -499,6 +499,13 @@ export const allegroChangeEvents = pgTable(
     index('allegro_change_events_type_index').on(
       table.eventType,
     ),
+
+    index('allegro_change_events_listing_journal_index').on(
+      table.listingId,
+      table.eventType,
+      table.occurredAt.desc(),
+      table.id.desc(),
+    ).where(sql`${table.eventType} IN ('PUBLICATION_OPERATION', 'STOCK_OPERATION')`),
   ],
 )
 

@@ -6276,7 +6276,10 @@ allegroAuth.post('/reconcile-listings', async (context) => {
         await database.insert(listingRemoteStates).values({ listingId: target.id, ...observation })
           .onConflictDoUpdate({ target: listingRemoteStates.listingId, set: observation })
       })
-      const ownership = await reconcileStockOwnership(database, ownershipSnapshot, observation)
+      const ownership = await reconcileStockOwnership(database, ownershipSnapshot, observation, {
+        accountId: session.platformAccountId,
+        environment: session.environment,
+      })
         .catch(() => ({ cleared: false, reason: 'OWNERSHIP_CHECK_FAILED' }))
       results.push({ listingId: target.id, ok: true, ownership })
     } catch (error) {

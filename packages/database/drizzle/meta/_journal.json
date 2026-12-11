@@ -225,6 +225,13 @@
                         "when": 1795520773257,
                         "tag": "0031_verified_missing_metadata",
                         "breakpoints": true
+                    },
+                    {
+                        "idx": 32,
+                        "version": "7",
+                        "when": 1795520773258,
+                        "tag": "0032_publication_journal_index",
+                        "breakpoints": true
                     }
                 ]
 }
