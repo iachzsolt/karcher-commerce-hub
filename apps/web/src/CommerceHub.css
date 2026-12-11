@@ -9631,6 +9631,30 @@ input:checked + span::after {
   font-size: 13px;
 }
 
+.manual-inventory-refresh-status-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.manual-inventory-refresh-status-hint {
+  color: #555555;
+  font-weight: 400;
+}
+
+.manual-inventory-refresh-status-time {
+  color: #777777;
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.manual-inventory-refresh-status-error {
+  margin: 8px 0 0;
+  color: #c00;
+  font-size: 12px;
+}
+
 .manual-inventory-refresh-progress {
   margin-top: 14px;
 }

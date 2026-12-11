@@ -8,6 +8,7 @@ import { API_BASE_URL } from '../config/api'
 import {
   deriveImportStatistics,
   formatCounter,
+  formatUnavailable,
   hungarianImportStatusLabel,
   hungarianRunStatusLabel,
   type ImportStatistics,
@@ -208,7 +209,7 @@ async function fetchLatestRun(
   }
 }
 
-function getStatusLabel(
+export function getStatusLabel(
   status: string,
 ) {
   switch (status) {
@@ -258,7 +259,7 @@ function getPurposeLabel(
   }
 }
 
-function getSourceLabel(
+export function getSourceLabel(
   sourceType: string,
 ) {
   switch (sourceType) {
@@ -537,8 +538,8 @@ function DataConnectionsSettings() {
                   return [
                     connection.id,
                     {
-                      itemCount: 0,
-                      normalizedCount: 0,
+                      itemCount: null,
+                      normalizedCount: null,
                     },
                   ] as const
                 }
@@ -2178,8 +2179,8 @@ function DataConnectionsSettings() {
                           metrics[
                             connection.id
                           ] ?? {
-                            itemCount: 0,
-                            normalizedCount: 0,
+                            itemCount: null,
+                            normalizedCount: null,
                           }
 
                         const stats =
@@ -2310,25 +2311,21 @@ function DataConnectionsSettings() {
                             <div className="connection-metrics-grid">
                               <div>
                                 <span>
-                                  Importált tételek
+                                  Pillanatkép tételek
                                 </span>
 
                                 <strong>
-                                  {
-                                    metric.itemCount
-                                  }
+                                  {formatCounter(metric.itemCount ?? null)}
                                 </strong>
                               </div>
 
                               <div>
                                 <span>
-                                  0-ra normalizálva
+                                  Pillanatkép 0-ra norm.
                                 </span>
 
                                 <strong>
-                                  {
-                                    metric.normalizedCount
-                                  }
+                                  {formatCounter(metric.normalizedCount ?? null)}
                                 </strong>
                               </div>
 
@@ -2365,31 +2362,39 @@ function DataConnectionsSettings() {
 
                                 <div>
                                   <span>
-                                    Legutóbbi kísérlet
+                                    Legutóbbi beolvasási kísérlet
                                   </span>
 
-                                  <strong>
-                                    {hungarianRunStatusLabel(
-                                      stats?.latestAttemptStatus ??
-                                        null,
-                                    )}
-                                  </strong>
-
-                                  {stats?.latestAttemptAt && (
-                                    <small>
-                                      {formatDate(
-                                        stats.latestAttemptAt,
-                                      )}
-                                    </small>
-                                  )}
-
-                                  {stats !== null &&
-                                    stats.latestAttemptError !==
-                                      null && (
-                                    <p>
-                                      {stats.latestAttemptError}
-                                    </p>
-                                  )}
+                                  {(() => {
+                                    const imp = stats?.independentImport
+                                    const isActual = imp && (
+                                      imp.status === 'SUCCESS' ||
+                                      imp.status === 'NO_CHANGE' ||
+                                      imp.status === 'FAILED'
+                                    )
+                                    if (isActual) {
+                                      return (
+                                        <>
+                                          <strong>
+                                            {hungarianImportStatusLabel(imp.status)}
+                                          </strong>
+                                          {imp.finishedAt && (
+                                            <small>
+                                              {formatDate(imp.finishedAt)}
+                                            </small>
+                                          )}
+                                          {imp.error && (
+                                            <p>{imp.error}</p>
+                                          )}
+                                        </>
+                                      )
+                                    }
+                                    return (
+                                      <>
+                                        <strong>{formatUnavailable(null)}</strong>
+                                      </>
+                                    )
+                                  })()}
                                 </div>
 
                                 {stats !== null &&
@@ -2413,7 +2418,7 @@ function DataConnectionsSettings() {
 
                                 <div>
                                   <span>
-                                    Importált sorok
+                                    Beolvasott sorok
                                   </span>
 
                                   <strong>
@@ -2437,8 +2442,7 @@ function DataConnectionsSettings() {
 
                                 <div>
                                   <span>
-                                    Utolsó importban 0-ra
-                                    normalizálva
+                                    Beolvasáskor 0-ra norm.
                                   </span>
 
                                   <strong>
@@ -2451,7 +2455,7 @@ function DataConnectionsSettings() {
 
                                 <div>
                                   <span>
-                                    Utolsó import állapota
+                                    Utolsó beolvasás állapota
                                   </span>
 
                                   <strong>

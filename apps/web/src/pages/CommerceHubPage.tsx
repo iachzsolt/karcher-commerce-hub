@@ -77,8 +77,10 @@ function PlatformCard({
 
 function OverviewSection({
   arukeresoActive,
+  dataConnectionCount,
 }: {
   arukeresoActive: boolean | null
+  dataConnectionCount: number | null
 }) {
   return (
     <>
@@ -119,10 +121,18 @@ function OverviewSection({
             Adatkapcsolatok
           </span>
 
-          <strong>0</strong>
+          <strong>
+            {dataConnectionCount === null ? '—' : String(dataConnectionCount)}
+          </strong>
 
           <span>
-            Még nincs beállítva
+            {dataConnectionCount === null
+              ? 'Betöltés…'
+              : dataConnectionCount === 0
+                ? 'Még nincs beállítva'
+                : dataConnectionCount === 1
+                  ? '1 adatkapcsolat'
+                  : `${dataConnectionCount} adatkapcsolat`}
           </span>
         </article>
 
@@ -286,6 +296,7 @@ function CommerceHubPage({
 }: CommerceHubPageProps) {
   const [arukeresoActive, setArukeresoActive] =
     useState<boolean | null>(null)
+  const [dataConnectionCount, setDataConnectionCount] = useState<number | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -311,6 +322,27 @@ function CommerceHubPage({
     return () => controller.abort()
   }, [section])
 
+  useEffect(() => {
+    const controller = new AbortController()
+
+    void fetch(
+      `${API_BASE_URL}/data-connections`,
+      { signal: controller.signal },
+    )
+      .then(async (response) => {
+        const result = (await response.json()) as {
+          data?: Array<{ connection: { id: string } }>
+        }
+
+        if (response.ok && Array.isArray(result.data)) {
+          setDataConnectionCount(result.data.length)
+        }
+      })
+      .catch(() => undefined)
+
+    return () => controller.abort()
+  }, [])
+
   return (
     <div className="app-shell">
       <CommerceHubTopbar />
@@ -320,6 +352,7 @@ function CommerceHubPage({
         {section === 'overview' && (
           <OverviewSection
             arukeresoActive={arukeresoActive}
+            dataConnectionCount={dataConnectionCount}
           />
         )}
 

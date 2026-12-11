@@ -13,11 +13,16 @@ import {
   deriveAllegroSyncStatistics,
   formatCounter,
   formatPercent,
+  formatUnavailable,
   hungarianRunStatusLabel,
   resolveInventoryProgress,
   type AllegroSyncStatistics,
   type InventoryRunLike,
 } from '../utils/inventoryStats'
+import {
+  getSourceLabel,
+  getStatusLabel,
+} from './DataConnectionsSettings'
 
 type DataConnection = {
   id: string
@@ -282,12 +287,13 @@ function ManualInventoryRefreshPanel() {
     fullRefreshRun,
     allegroStats,
   )
-  const countersToShow =
-    allegroStats?.attemptCounters ?? allegroStats?.counters ?? null
-  const reconciliationTimeouts =
-    allegroStats?.reconciliationTimeouts ?? null
   const isRunningAttempt =
     fullRefreshActive || allegroStats?.status === 'RUNNING'
+  const countersToShow = isRunningAttempt
+    ? allegroStats?.attemptCounters ?? null
+    : allegroStats?.counters ?? allegroStats?.attemptCounters ?? null
+  const reconciliationTimeouts =
+    allegroStats?.reconciliationTimeouts ?? null
 
   if (loading) {
     return (
@@ -331,32 +337,30 @@ function ManualInventoryRefreshPanel() {
         </div>
       )}
 
-      <div className="manual-inventory-refresh-connection-select">
+      <div className="wizard-grid wizard-grid-source manual-inventory-refresh-connection-select">
         <label htmlFor="manual-inventory-refresh-connection">
-          Adatkapcsolat
-        </label>
-        <select
-          id="manual-inventory-refresh-connection"
-          value={selectedConnectionId}
-          onChange={event =>
-            setSelectedConnectionId(event.target.value)
-          }
-          disabled={loading}
-        >
-          {connections.length === 0 ? (
-            <option value="" disabled>
-              Nincs elérhető INVENTORY célú adatkapcsolat
-            </option>
-          ) : (
-            connections.map((conn) => (
-              <option key={conn.connection.id} value={conn.connection.id}>
-                {conn.connection.name} ({conn.connection.sourceType}){' '}
-                {conn.connection.isActive ? '· Aktív' : '· Inaktív'}{' '}
-                {conn.connection.status !== 'READY' && `· ${conn.connection.status}`}
+          <span>Adatkapcsolat</span>
+          <select
+            id="manual-inventory-refresh-connection"
+            value={selectedConnectionId}
+            onChange={event =>
+              setSelectedConnectionId(event.target.value)
+            }
+            disabled={loading}
+          >
+            {connections.length === 0 ? (
+              <option value="" disabled>
+                Nincs elérhető INVENTORY célú adatkapcsolat
               </option>
-            ))
-          )}
-        </select>
+            ) : (
+              connections.map((conn) => (
+                <option key={conn.connection.id} value={conn.connection.id}>
+                  {conn.connection.name} · {getSourceLabel(conn.connection.sourceType)} · {conn.connection.isActive ? 'Aktív' : 'Inaktív'} · {getStatusLabel(conn.connection.status)}
+                </option>
+              ))
+            )}
+          </select>
+        </label>
       </div>
 
       <div className="manual-inventory-refresh-actions">
@@ -381,18 +385,24 @@ function ManualInventoryRefreshPanel() {
 
       {fullRefreshRun && (
         <div role="status" className="manual-inventory-refresh-status">
-          <strong>
-            {hungarianRunStatusLabel(fullRefreshRun.status)}
-          </strong>
-          {fullRefreshActive && <span> · A készletszinkronizáció automatikusan folytatódik.</span>}
-          {fullRefreshRun.finishedAt && (
-            <span>
-              {' '}· Befejezve: {formatDate(fullRefreshRun.finishedAt)}. Az
-              Allegro eredménye és a függő műveletek az Előzményekben
-              láthatók.
-            </span>
-          )}
-          {fullRefreshRun.error && <p>{fullRefreshRun.error}</p>}
+          <div className="manual-inventory-refresh-status-main">
+            <strong>
+              {hungarianRunStatusLabel(fullRefreshRun.status)}
+            </strong>
+            {fullRefreshActive && (
+              <span className="manual-inventory-refresh-status-hint">
+                A készletszinkronizáció automatikusan folytatódik.
+              </span>
+            )}
+            {fullRefreshRun.finishedAt && (
+              <span className="manual-inventory-refresh-status-time">
+                Befejezve: {formatDate(fullRefreshRun.finishedAt)}. Az
+                Allegro eredménye és a függő műveletek az Előzményekben
+                láthatók.
+              </span>
+            )}
+          </div>
+          {fullRefreshRun.error && <p className="manual-inventory-refresh-status-error">{fullRefreshRun.error}</p>}
           {fullRefreshActive && (
             <button
               type="button"
@@ -466,6 +476,12 @@ function ManualInventoryRefreshPanel() {
                   tükrözik.
                 </p>
               )}
+              {!isRunningAttempt && countersToShow !== null && allegroStats?.counters && (
+                <p>
+                  A számlálók az utoljára befejeződött futás összesített
+                  eredményeit mutatják.
+                </p>
+              )}
             </div>
           </div>
 
@@ -519,7 +535,7 @@ function ManualInventoryRefreshPanel() {
             <div className="connection-metrics-grid">
               <div>
                 <span>
-                  Feldolgozva
+                  Feldolgozási kísérletek
                 </span>
 
                 <strong>
@@ -577,25 +593,43 @@ function ManualInventoryRefreshPanel() {
                 </strong>
               </div>
 
-              <div>
-                <span>
-                  Függőben
-                </span>
+              {isRunningAttempt && (
+                <>
+                  <div>
+                    <span>
+                      Jelenlegi batch függőben
+                    </span>
 
-                <strong>
-                  {formatCounter(countersToShow.pending)}
-                </strong>
-              </div>
+                    <strong>
+                      {formatCounter(countersToShow.pending)}
+                    </strong>
+                  </div>
 
-              <div>
-                <span>
-                  Sikertelen
-                </span>
+                  <div>
+                    <span>
+                      Sikertelen (eddigi)
+                    </span>
 
-                <strong>
-                  {formatCounter(countersToShow.failed)}
-                </strong>
-              </div>
+                    <strong>
+                      {formatCounter(countersToShow.failed)}
+                    </strong>
+                  </div>
+                </>
+              )}
+
+              {!isRunningAttempt && (
+                <>
+                  <div>
+                    <span>
+                      Sikertelen
+                    </span>
+
+                    <strong>
+                      {formatCounter(countersToShow.failed)}
+                    </strong>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
