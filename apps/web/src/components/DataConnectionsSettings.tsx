@@ -2310,11 +2310,25 @@ function DataConnectionsSettings() {
                             <div className="connection-metrics-grid">
                               <div>
                                 <span>
-                                  Pillanatkép tételek
+                                  Beolvasott sorok (egyedi SKU)
                                 </span>
 
                                 <strong>
-                                  {formatCounter(metric.itemCount ?? null)}
+                                  {formatCounter(
+                                    stats?.rowsImported ?? null,
+                                  )}
+                                </strong>
+                              </div>
+
+                              <div>
+                                <span>
+                                  Változott cikkek
+                                </span>
+
+                                <strong>
+                                  {formatCounter(
+                                    stats?.changedItemCount ?? null,
+                                  )}
                                 </strong>
                               </div>
 
@@ -2340,139 +2354,53 @@ function DataConnectionsSettings() {
                                   )}
                                 </strong>
                               </div>
-                            </div>
 
-                            {connection.purpose === 'INVENTORY' && (
-                              <div className="connection-import-statistics">
-                                <div>
-                                  <span>
-                                    Konfigurált forrás
-                                  </span>
+                              <div>
+                                <span>
+                                  Legutóbbi beolvasási kísérlet
+                                </span>
 
-                                  <strong>
-                                    {getSourceLabel(
-                                      connection.sourceType,
-                                    )}{' '}
-                                    {config?.sheetName
-                                      ? `· ${config.sheetName}`
-                                      : ''}
-                                  </strong>
-                                </div>
-
-                                <div>
-                                  <span>
-                                    Legutóbbi beolvasási kísérlet
-                                  </span>
-
-                                  {(() => {
-                                    const imp = stats?.independentImport
-                                    const isActual = imp && (
-                                      imp.status === 'SUCCESS' ||
-                                      imp.status === 'NO_CHANGE' ||
-                                      imp.status === 'FAILED'
-                                    )
-                                    if (isActual) {
-                                      return (
-                                        <>
-                                          <strong>
-                                            {hungarianImportStatusLabel(imp.status)}
-                                          </strong>
-                                          {imp.finishedAt && (
-                                            <small>
-                                              {formatDate(imp.finishedAt)}
-                                            </small>
-                                          )}
-                                          {imp.error && (
-                                            <p>{imp.error}</p>
-                                          )}
-                                        </>
-                                      )
-                                    }
+                                {(() => {
+                                  const imp = stats?.independentImport
+                                  const isActual = imp && (
+                                    imp.status === 'SUCCESS' ||
+                                    imp.status === 'NO_CHANGE' ||
+                                    imp.status === 'FAILED'
+                                  )
+                                  if (isActual) {
                                     return (
                                       <>
-                                        <strong>{formatUnavailable(null)}</strong>
+                                        <strong>
+                                          {hungarianImportStatusLabel(imp.status)}
+                                        </strong>
+                                        {imp.finishedAt && (
+                                          <small>
+                                            {formatDate(imp.finishedAt)}
+                                          </small>
+                                        )}
                                       </>
                                     )
-                                  })()}
-                                </div>
-
-                                {stats !== null &&
-                                  stats.lastSnapshotAppliedAt !== null &&
-                                  stats.lastSnapshotAppliedAt !==
-                                    connection.lastSuccessfulAt && (
-                                  <div>
-                                    <span>
-                                      Legutóbbi alkalmazott
-                                      pillanatkép
-                                    </span>
-
-                                    <strong className="connection-date-value">
-                                      {formatDate(
-                                        stats
-                                          .lastSnapshotAppliedAt,
-                                      )}
-                                    </strong>
-                                  </div>
-                                )}
-
-                                <div>
-                                  <span>
-                                    Beolvasott sorok
-                                  </span>
-
-                                  <strong>
-                                    {formatCounter(
-                                      stats?.rowsImported ?? null,
-                                    )}
-                                  </strong>
-                                </div>
-
-                                <div>
-                                  <span>
-                                    Változott cikkek
-                                  </span>
-
-                                  <strong>
-                                    {formatCounter(
-                                      stats?.changedItemCount ?? null,
-                                    )}
-                                  </strong>
-                                </div>
-
-                                <div>
-                                  <span>
-                                    Beolvasáskor 0-ra norm.
-                                  </span>
-
-                                  <strong>
-                                    {formatCounter(
-                                      stats?.rowsNormalizedToZero ??
-                                        null,
-                                    )}
-                                  </strong>
-                                </div>
-
-                                <div>
-                                  <span>
-                                    Utolsó beolvasás állapota
-                                  </span>
-
-                                  <strong>
-                                    {hungarianImportStatusLabel(
-                                      stats?.latestImportStatus ??
-                                        null,
-                                    )}
-                                  </strong>
-
-                                  {stats !== null &&
-                                    stats.latestImportError !== null && (
-                                    <p>
-                                      {stats.latestImportError}
-                                    </p>
-                                  )}
-                                </div>
+                                  }
+                                  return (
+                                    <strong>{formatUnavailable(null)}</strong>
+                                  )
+                                })()}
                               </div>
-                            )}
+
+                              <div>
+                                <span>
+                                  Beolvasáskor 0-ra norm.
+                                </span>
+
+                                <strong>
+                                  {formatCounter(
+                                    stats?.rowsNormalizedToZero ??
+                                      null,
+                                  )}
+                                </strong>
+                              </div>
+                            </div>
+
 
                             {config && (
                               <div className="connection-config-grid">
