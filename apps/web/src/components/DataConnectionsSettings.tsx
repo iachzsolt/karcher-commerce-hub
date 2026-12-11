@@ -10,7 +10,6 @@ import {
   formatCounter,
   formatUnavailable,
   hungarianImportStatusLabel,
-  hungarianRunStatusLabel,
   type ImportStatistics,
   type IndependentImportLike,
   type InventoryRunLike,

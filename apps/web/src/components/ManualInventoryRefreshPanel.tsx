@@ -13,7 +13,6 @@ import {
   deriveAllegroSyncStatistics,
   formatCounter,
   formatPercent,
-  formatUnavailable,
   hungarianRunStatusLabel,
   resolveInventoryProgress,
   type AllegroSyncStatistics,
