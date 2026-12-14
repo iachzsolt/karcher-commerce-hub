@@ -132,6 +132,16 @@ export type ReconciliationDecision = {
 
 const BB42_PATTERN = /"code"\s*:\s*"BB42"/
 
+/**
+ * Badge ABSENCE is authoritative only for rows whose badge was demonstrably
+ * live (ACTIVE) or whose finish was already attempted (FINISHING /
+ * FINISH_FAILED). For pre-badge rows (AWAITING_BADGE, IN_VERIFICATION,
+ * WAITING_FOR_PUBLICATION, PREPARED, ...) a missing badge may just be
+ * Allegro's publication lag, so absence is never evidence for them; only a
+ * terminal matching badge can close them. Whitelist: fail closed.
+ */
+export const ABSENCE_ELIGIBLE_CAMPAIGN_STATUSES = ['ACTIVE', 'FINISHING', 'FINISH_FAILED'] as const
+
 export function decideCampaignReconciliation(
   membership: ReconciliationMembership,
   evidence: BadgeEvidence,
@@ -143,6 +153,9 @@ export function decideCampaignReconciliation(
   if (!evidence.ok) return { ...base, action: 'UNVERIFIED', reason: evidence.reason }
   const matchingStatuses = evidence.badges.filter(b => b.campaignId === membership.externalCampaignId).map(b => b.status)
   if (matchingStatuses.length === 0) {
+    if (!(ABSENCE_ELIGIBLE_CAMPAIGN_STATUSES as readonly string[]).includes(membership.campaignStatus ?? '')) {
+      return { ...base, action: 'UNVERIFIED', reason: 'BADGE_ABSENCE_NOT_AUTHORITATIVE_FOR_STATUS' }
+    }
     return { action: 'FINISH', reason: 'CAMPAIGN_BADGE_ABSENT_AFTER_END', evidenceKind: 'BADGE_ABSENT_AFTER_END', bb42History, matchingStatuses }
   }
   if (matchingStatuses.some(status => NON_TERMINAL_BADGE_STATUSES.includes(status))) {
@@ -200,6 +213,11 @@ export async function applyCampaignReconciliation(
     actor: input.actor,
     decidedAt: new Date().toISOString(),
   })
+  // Anything other than explicit terminal-badge evidence is treated as the
+  // absence path and re-checked against the whitelist inside the statement.
+  const absenceGuard = input.evidenceSummary.evidenceKind === 'BADGE_TERMINAL'
+    ? sql``
+    : sql`and coalesce(lc.campaign_status, '') in (${sqlList(ABSENCE_ELIGIBLE_CAMPAIGN_STATUSES)})`
   const result = await database.execute(sql`
     with target as (
       select lc.* from listing_campaigns lc
@@ -210,6 +228,7 @@ export async function applyCampaignReconciliation(
         and coalesce(lc.campaign_status, '') not in (${sqlList(IN_FLIGHT_CAMPAIGN_STATUSES)})
         and coalesce(lc.application_status, '') not in (${sqlList(IN_FLIGHT_APPLICATION_STATUSES)})
         and lc.valid_to <= clock_timestamp() - ${GRACE_INTERVAL}
+        ${absenceGuard}
       for update
     ),
     upd as (

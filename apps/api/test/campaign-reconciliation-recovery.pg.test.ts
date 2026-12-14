@@ -238,6 +238,23 @@ describe('reconcileCampaignMemberships: apply', () => {
     assert.equal(only(await run(s, [live.id], true, remote)).decision, 'NOT_CANDIDATE')
   })
 
+  it('processed but badge never observed (AWAITING_BADGE / IN_VERIFICATION / WAITING_FOR_PUBLICATION) + empty badges -> UNVERIFIED, nothing written', async () => {
+    for (const campaign_status of ['AWAITING_BADGE', 'IN_VERIFICATION', 'WAITING_FOR_PUBLICATION']) {
+      const s = await seedListing(harness.pg, {})
+      const m = await seedMembership(s.listingId, { campaign_status, finish_error: null, finish_retry_count: 0 })
+      const before = await snapshot()
+      const remote = emptyRemote()
+      const r = only(await run(s, [m.id], true, remote))
+      assert.equal(r.candidate, true)
+      assert.equal(remote.calls.length, 1)
+      assert.equal(r.decision, 'UNVERIFIED')
+      assert.equal(r.reason, 'BADGE_ABSENCE_NOT_AUTHORITATIVE_FOR_STATUS')
+      assert.equal(r.applied, false)
+      assert.deepEqual(await snapshot(), before)
+      assert.equal(await isProtected(s.listingId), true)
+    }
+  })
+
   it('never-submitted rows are not candidates and stay untouched', async () => {
     const s = await seedListing(harness.pg, {})
     const draft = await seedMembership(s.listingId, { campaign_status: 'DRAFT', application_status: null, external_application_id: null, finish_error: null, finish_retry_count: 0 })
@@ -376,6 +393,25 @@ describe('applyCampaignReconciliation: CAS', () => {
       assert.equal(r.applied, false, JSON.stringify(o))
     }
     assert.equal((await events(s.listingId)).length, 0)
+  })
+
+  it('absence evidence is refused at SQL level for pre-badge rows; terminal-badge evidence is accepted', async () => {
+    const s = await seedListing(harness.pg, {})
+    for (const campaign_status of ['AWAITING_BADGE', 'IN_VERIFICATION', 'WAITING_FOR_PUBLICATION']) {
+      const m = await seedMembership(s.listingId, { campaign_status })
+      const absent = await applyCampaignReconciliation(harness.db, { membershipId: m.id, expectedVersion: await version(m.id), decision: { action: 'FINISH' }, evidenceSummary: summary(s), actor: ACTOR })
+      assert.equal(absent.applied, false, campaign_status)
+      // Missing/unknown evidenceKind is treated as absence (fail closed).
+      const unknownKind = await applyCampaignReconciliation(harness.db, { membershipId: m.id, expectedVersion: await version(m.id), decision: { action: 'FINISH' }, evidenceSummary: { ...summary(s), evidenceKind: 'SOMETHING' }, actor: ACTOR })
+      assert.equal(unknownKind.applied, false, campaign_status)
+      assert.equal((await rowOf(m.id)).campaign_status, campaign_status)
+    }
+    assert.equal((await events(s.listingId)).length, 0)
+    const terminal = await seedMembership(s.listingId, { campaign_status: 'AWAITING_BADGE' })
+    const r = await applyCampaignReconciliation(harness.db, { membershipId: terminal.id, expectedVersion: await version(terminal.id), decision: { action: 'FINISH' }, evidenceSummary: { ...summary(s), evidenceKind: 'BADGE_TERMINAL', matchingStatuses: ['FINISHED'] }, actor: ACTOR })
+    assert.equal(r.applied, true)
+    assert.equal((await rowOf(terminal.id)).campaign_status, 'FINISHED')
+    assert.equal((await events(s.listingId)).length, 1)
   })
 
   it('only FINISH/DECLINE decisions can be applied', async () => {

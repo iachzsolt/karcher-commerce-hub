@@ -124,6 +124,24 @@ test('decision: absent badge after end -> FINISH; BB42 history is informational 
   assert.equal(noBb42.bb42History, false)
 })
 
+test('decision: badge absence is authoritative only for ACTIVE / FINISHING / FINISH_FAILED rows', () => {
+  for (const campaignStatus of ['ACTIVE', 'FINISHING', 'FINISH_FAILED']) {
+    const d = decideCampaignReconciliation(membership({ campaignStatus }), evidenceOf(), now)
+    assert.equal(d.action, 'FINISH', campaignStatus)
+    assert.equal(d.evidenceKind, 'BADGE_ABSENT_AFTER_END')
+  }
+  for (const campaignStatus of ['AWAITING_BADGE', 'IN_VERIFICATION', 'WAITING_FOR_PUBLICATION', 'PREPARED', 'DRAFT', 'SOMETHING_NEW', null]) {
+    const absent = decideCampaignReconciliation(membership({ campaignStatus }), evidenceOf(['other', 'ACTIVE']), now)
+    assert.equal(absent.action, 'UNVERIFIED', String(campaignStatus))
+    assert.equal(absent.reason, 'BADGE_ABSENCE_NOT_AUTHORITATIVE_FOR_STATUS')
+    assert.equal(absent.evidenceKind, undefined)
+    // A terminal matching badge is still positive evidence for pre-badge rows.
+    assert.equal(decideCampaignReconciliation(membership({ campaignStatus }), evidenceOf(['camp-1', 'FINISHED']), now).action, 'FINISH')
+    assert.equal(decideCampaignReconciliation(membership({ campaignStatus }), evidenceOf(['camp-1', 'DECLINED']), now).action, 'DECLINE')
+    assert.equal(decideCampaignReconciliation(membership({ campaignStatus }), evidenceOf(['camp-1', 'ACTIVE']), now).action, 'KEEP')
+  }
+})
+
 test('decision: BB42 history alone is never sufficient', () => {
   const d = decideCampaignReconciliation(membership(), { ok: false, reason: 'REMOTE_HTTP_500', httpStatuses: [500], pages: 1 }, now)
   assert.equal(d.action, 'UNVERIFIED')
