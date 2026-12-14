@@ -2,6 +2,8 @@ import { and, desc, eq, gt, isNull, lte, sql } from 'drizzle-orm'
 import { allegroChangeEvents, createDatabase, listingDesiredStates, listingRemoteStates, platformAccounts, platformListings, platforms, products, schedulerLeases } from '@karcher-commerce-hub/database'
 import { PUBLICATION_LEASE_MS, type PublicationAudit, type PublicationCommand, type PublicationLeaseStore, type PublicationObservation, type PublicationSnapshot, type PublicationTarget } from './allegro-publication-operation.js'
 
+import { listingHasProtectingCampaignSql } from './campaign-protection.js'
+
 type Database = ReturnType<typeof createDatabase>
 export function createPublicationLeaseStore(database: Database): PublicationLeaseStore {
   const expiry = sql<Date>`now() + (${PUBLICATION_LEASE_MS} * interval '1 millisecond')`
@@ -41,9 +43,7 @@ export async function readPublicationSnapshot(database: Database, listingId: str
       order by e.occurred_at desc,e.id desc limit 1),false)`,
     duplicateCount: sql<number>`(select count(*)::int from platform_listings x where x.product_id=${platformListings.productId}
       and x.account_id=${platformListings.accountId} and x.marketplace=${platformListings.marketplace} and x.archived_at is null)`,
-    campaignBlocked: sql<boolean>`exists(select 1 from listing_campaigns c where c.listing_id=${platformListings.id}
-      and coalesce(c.campaign_status,'') not in ('FINISHED','DECLINED') and coalesce(c.application_status,'') <> 'DECLINED'
-      and not (c.external_application_id is null and coalesce(c.application_status,'') in ('PREPARED','SCHEDULED') and coalesce(c.campaign_status,'')='PREPARED'))`,
+    campaignBlocked: sql<boolean>`${sql.raw(listingHasProtectingCampaignSql('platform_listings.id'))}`,
   }).from(platformListings)
     .innerJoin(listingDesiredStates, eq(listingDesiredStates.listingId, platformListings.id))
     .leftJoin(listingRemoteStates, eq(listingRemoteStates.listingId, platformListings.id))

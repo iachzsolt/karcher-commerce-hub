@@ -21,6 +21,7 @@ import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
 import type { createDatabase } from '@karcher-commerce-hub/database'
 import { publicationLeaseName, resolvePublicationLease, type PublicationLease } from './allegro-publication-operation.js'
+import { listingHasProtectingCampaignSql } from './campaign-protection.js'
 
 type Database = ReturnType<typeof createDatabase>
 
@@ -588,15 +589,7 @@ async function recoverStaleAutoPauseCore(
         and exists (select 1 from evidence)
         and (select id from latest_pub) = (select success_event_id from evidence)
         and coalesce((select new_value from latest_stock), 'SUCCESS') in ('SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND')
-        and not exists (
-          select 1 from listing_campaigns lc
-          where lc.listing_id = d.listing_id
-            and coalesce(lc.campaign_status, '') not in ('FINISHED', 'DECLINED')
-            and coalesce(lc.application_status, '') <> 'DECLINED'
-            and not (lc.external_application_id is null
-                 and coalesce(lc.application_status, '') in ('PREPARED', 'SCHEDULED')
-                 and coalesce(lc.campaign_status, '') = 'PREPARED')
-        )
+        and not ${sql.raw(listingHasProtectingCampaignSql('d.listing_id'))}
         and not exists (
           select 1 from listing_price_schedules lps
           where lps.listing_id = d.listing_id

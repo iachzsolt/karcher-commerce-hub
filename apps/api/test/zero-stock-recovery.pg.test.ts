@@ -1374,3 +1374,158 @@ describe('recoverStaleAutoPauseForZeroStockBound: binding is mandatory (producti
     assert.deepEqual(names, ['recoverStaleAutoPauseForZeroStockBound'])
   })
 })
+
+describe('E2.3 campaign protection consumers (recovery predicate + publication snapshot)', () => {
+  const EXPIRED_MSG = 'Automatic submission stopped because the campaign period expired: 2026-09-20T21:59:00.000Z'
+  const ALREADY_MSG = 'Submission period already expired: 2026-09-20T21:59:00.000Z'
+  const BB18 = '{"errors":[{"code":"BB18","message":"Invalid campaign","details":null,"path":"campaign.id","metadata":{}}]}'
+  const BB42 = '{"errors":[{"code":"BB42","message":"A kampány lezárult, ezért módosításra már nincs lehetőség.","details":null,"path":"campaign.id","userMessage":"A kampány lezárult, ezért módosításra már nincs lehetőség.","metadata":{}}]}'
+
+  type CampaignFixture = {
+    campaignStatus: string | null
+    applicationStatus: string | null
+    externalApplicationId?: string | null
+    applicationError?: string | null
+    retryCount?: number
+    finishError?: string | null
+    validTo?: string | null
+  }
+
+  async function insertCampaign(listingId: string, key: string, f: CampaignFixture) {
+    const { rows } = await harness.pg.query<{ id: string }>(
+      `insert into listing_campaigns (listing_id, external_campaign_id, campaign_status, application_status, external_application_id,
+         application_error, retry_count, finish_error, valid_to)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning id::text as id`,
+      [listingId, key, f.campaignStatus, f.applicationStatus, f.externalApplicationId ?? null, f.applicationError ?? null,
+        f.retryCount ?? 0, f.finishError ?? null, f.validTo ?? null])
+    return rows[0].id
+  }
+
+  async function recoverWith(fixtures: CampaignFixture[]) {
+    const { seeded, snapshot } = await seedZeroStockAutoPaused(harness.pg, harness.db)
+    const ids: string[] = []
+    for (const [i, f] of fixtures.entries()) ids.push(await insertCampaign(seeded.listingId, `e23-${i}`, f))
+    const target = { listingId: seeded.listingId, offerId: seeded.offerId, accountId: seeded.accountId }
+    const result = await runRecovery(harness.db, seeded.listingId, snapshot, scopeOf(seeded), target)
+    return { seeded, result, ids, snapshot, target }
+  }
+
+  it('DRAFT membership that was never dispatched does not block recovery', async () => {
+    const { seeded, result } = await recoverWith([{ campaignStatus: 'DRAFT', applicationStatus: null }])
+    assert.ok(result, 'recovers')
+    assert.equal((await readDesired(harness.pg, seeded.listingId)).stock_auto_paused, false)
+  })
+
+  it('pre-dispatch expired FAILED rows with retry_count 0 do not block recovery', async () => {
+    for (const message of [EXPIRED_MSG, ALREADY_MSG]) {
+      const { result } = await recoverWith([{ campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: message }])
+      assert.ok(result, message)
+    }
+  })
+
+  it('the same FAILED rows with retry_count 1 block recovery', async () => {
+    for (const message of [EXPIRED_MSG, ALREADY_MSG]) {
+      const { seeded, result } = await recoverWith([{ campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: message, retryCount: 1 }])
+      assert.equal(result, null, message)
+      assert.equal((await readDesired(harness.pg, seeded.listingId)).stock_auto_paused, true)
+    }
+  })
+
+  it('ambiguous never-confirmed rows block recovery (BB18 JSON, exception text, SUBMISSION_UNKNOWN, SUBMITTING, SCHEDULED retry>0)', async () => {
+    const blockers: CampaignFixture[] = [
+      { campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: BB18 },
+      { campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: 'fetch failed: ETIMEDOUT' },
+      { campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: 'Automatic submission stopped after 3 failed attempts' },
+      { campaignStatus: 'PREPARED', applicationStatus: 'SUBMISSION_UNKNOWN' },
+      { campaignStatus: 'PREPARED', applicationStatus: 'SUBMITTING' },
+      { campaignStatus: 'PREPARED', applicationStatus: 'SCHEDULED', retryCount: 2 },
+    ]
+    for (const blocker of blockers) {
+      const { seeded, result } = await recoverWith([blocker])
+      assert.equal(result, null, JSON.stringify(blocker))
+      assert.equal((await readDesired(harness.pg, seeded.listingId)).stock_auto_paused, true)
+      assert.equal((await journal(harness.pg, seeded.listingId)).filter(e => e.event_type === 'OWNERSHIP').length, 0)
+    }
+  })
+
+  it('FINISHING / ACTIVE / FINISH_FAILED (with application id) block recovery', async () => {
+    for (const campaignStatus of ['FINISHING', 'ACTIVE', 'FINISH_FAILED']) {
+      const { result } = await recoverWith([{ campaignStatus, applicationStatus: 'PROCESSED', externalApplicationId: 'app-1' }])
+      assert.equal(result, null, campaignStatus)
+    }
+  })
+
+  it('FINISH_FAILED blocks before reconciliation and no longer after applyCampaignReconciliation FINISHED', async () => {
+    const { seeded, snapshot, target } = await seedZeroStockAutoPaused(harness.pg, harness.db).then(s => ({ ...s, target: { listingId: s.seeded.listingId, offerId: s.seeded.offerId, accountId: s.seeded.accountId } }))
+    const id = await insertCampaign(seeded.listingId, 'stale', {
+      campaignStatus: 'FINISH_FAILED', applicationStatus: 'PROCESSED', externalApplicationId: 'app-1', finishError: BB42,
+      validTo: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+    })
+    assert.equal(await runRecovery(harness.db, seeded.listingId, snapshot, scopeOf(seeded), target), null, 'blocked before reconciliation')
+    const { rows } = await harness.pg.query<{ v: string }>(`select to_jsonb(lc)::text as v from listing_campaigns lc where id = $1`, [id])
+    const { applyCampaignReconciliation } = await import('../src/campaign-reconciliation-recovery.ts')
+    const applied = await applyCampaignReconciliation(harness.db, {
+      membershipId: id, expectedVersion: rows[0].v, decision: { action: 'FINISH' }, actor: 'admin@example.test',
+      evidenceSummary: { evidenceKind: 'BADGE_ABSENT_AFTER_END', bb42History: true, matchingStatuses: [], pages: 1, httpStatuses: [200], badgeCountForOffer: 0, validTo: null, externalApplicationId: 'app-1' },
+    })
+    assert.equal(applied.applied, true)
+    const result = await runRecovery(harness.db, seeded.listingId, snapshot, scopeOf(seeded), target)
+    assert.ok(result, 'recovers after reconciliation')
+    assert.equal((await readDesired(harness.pg, seeded.listingId)).stock_auto_paused, false)
+  })
+
+  it('overlapping: reconciled expired membership + live ACTIVE membership still blocks', async () => {
+    const { seeded, snapshot, target } = await seedZeroStockAutoPaused(harness.pg, harness.db).then(s => ({ ...s, target: { listingId: s.seeded.listingId, offerId: s.seeded.offerId, accountId: s.seeded.accountId } }))
+    const expired = await insertCampaign(seeded.listingId, 'expired', {
+      campaignStatus: 'FINISH_FAILED', applicationStatus: 'PROCESSED', externalApplicationId: 'app-1', finishError: BB42,
+      validTo: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+    })
+    await insertCampaign(seeded.listingId, 'live', {
+      campaignStatus: 'ACTIVE', applicationStatus: 'PROCESSED', externalApplicationId: 'app-2', validTo: new Date(Date.now() + 86_400_000).toISOString(),
+    })
+    const { rows } = await harness.pg.query<{ v: string }>(`select to_jsonb(lc)::text as v from listing_campaigns lc where id = $1`, [expired])
+    const { applyCampaignReconciliation } = await import('../src/campaign-reconciliation-recovery.ts')
+    assert.equal((await applyCampaignReconciliation(harness.db, {
+      membershipId: expired, expectedVersion: rows[0].v, decision: { action: 'FINISH' }, actor: 'admin@example.test',
+      evidenceSummary: { evidenceKind: 'BADGE_ABSENT_AFTER_END', bb42History: true, matchingStatuses: [], pages: 1, httpStatuses: [200], badgeCountForOffer: 0, validTo: null, externalApplicationId: 'app-1' },
+    })).applied, true)
+    assert.equal(await runRecovery(harness.db, seeded.listingId, snapshot, scopeOf(seeded), target), null)
+    assert.equal((await readDesired(harness.pg, seeded.listingId)).stock_auto_paused, true)
+  })
+
+  it('readPublicationSnapshot().campaignBlocked matches the classifier for the same fixtures', async () => {
+    const { readPublicationSnapshot } = await import('../src/allegro-publication-store.ts')
+    const { classifyCampaignMembership } = await import('../src/campaign-protection.ts')
+    const fixtures: CampaignFixture[] = [
+      { campaignStatus: 'DRAFT', applicationStatus: null },
+      { campaignStatus: 'PREPARED', applicationStatus: 'PREPARED' },
+      { campaignStatus: 'PREPARED', applicationStatus: 'SCHEDULED' },
+      { campaignStatus: 'PREPARED', applicationStatus: 'SCHEDULED', retryCount: 1 },
+      { campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: EXPIRED_MSG },
+      { campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: EXPIRED_MSG, retryCount: 1 },
+      { campaignStatus: 'PREPARED', applicationStatus: 'FAILED', applicationError: BB18 },
+      { campaignStatus: 'PREPARED', applicationStatus: 'SUBMISSION_UNKNOWN' },
+      { campaignStatus: 'PREPARED', applicationStatus: 'SUBMITTING' },
+      { campaignStatus: 'FINISH_FAILED', applicationStatus: 'PROCESSED', externalApplicationId: 'a' },
+      { campaignStatus: 'FINISHING', applicationStatus: 'PROCESSED', externalApplicationId: 'a' },
+      { campaignStatus: 'ACTIVE', applicationStatus: 'PROCESSED', externalApplicationId: 'a' },
+      { campaignStatus: 'FINISHED', applicationStatus: 'PROCESSED', externalApplicationId: 'a' },
+      { campaignStatus: 'DECLINED', applicationStatus: 'DECLINED' },
+    ]
+    for (const fixture of fixtures) {
+      const seeded = await seedListing(harness.pg, {})
+      await insertCampaign(seeded.listingId, 'only', fixture)
+      const snap = await readPublicationSnapshot(harness.db, seeded.listingId, seeded.accountId, seeded.environment)
+      assert.ok(snap, 'snapshot found')
+      const expected = classifyCampaignMembership({ ...fixture, externalApplicationId: fixture.externalApplicationId ?? null, applicationError: fixture.applicationError ?? null, retryCount: fixture.retryCount ?? 0 }) === 'PROTECTING'
+      assert.equal(snap.campaignBlocked, expected, JSON.stringify(fixture))
+    }
+    // No memberships at all, and mixed memberships.
+    const none = await seedListing(harness.pg, {})
+    assert.equal((await readPublicationSnapshot(harness.db, none.listingId, none.accountId, none.environment))?.campaignBlocked, false)
+    const mixed = await seedListing(harness.pg, {})
+    await insertCampaign(mixed.listingId, 'a', { campaignStatus: 'FINISHED', applicationStatus: 'PROCESSED', externalApplicationId: 'a' })
+    await insertCampaign(mixed.listingId, 'b', { campaignStatus: 'ACTIVE', applicationStatus: 'PROCESSED', externalApplicationId: 'b' })
+    assert.equal((await readPublicationSnapshot(harness.db, mixed.listingId, mixed.accountId, mixed.environment))?.campaignBlocked, true)
+  })
+})
