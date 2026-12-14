@@ -1206,7 +1206,8 @@ describe('recoverStaleAutoPauseForZeroStockBound (PGlite)', () => {
 
     // Use real publication executor to dispatch ACTIVATE (which writes journal)
     const { executePublicationOperation } = await import('../src/allegro-publication-operation.ts')
-    const { readPublicationSnapshot, persistPublicationObservation, latestPublicationCommand, recordPublicationAudit, createPublicationLeaseStore } = await import('../src/allegro-publication-store.ts')
+    const { readPublicationSnapshot, persistPublicationObservation, latestPublicationCommand, createPublicationLeaseStore } = await import('../src/allegro-publication-store.ts')
+    const { recordPublicationAudit } = await import('./support/publication-audit.ts')
 
     const target = { listingId: seeded.listingId, offerId: seeded.offerId, accountId: seeded.accountId }
     let remoteProbeCount = 0

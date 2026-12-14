@@ -7,10 +7,13 @@ import { shouldRestoreLockedBaseAfterPriceSchedule, shouldWriteAllegroPrice } fr
 import { compareObservedStock, observedStockMatches } from './allegro-stock-policy.js'
 import { readStockOwnershipSnapshot, reconcileStockOwnership } from './allegro-stock-ownership.js'
 import { executePublicationOperation, mapPublicationResultToPushStatus, withPublicationLease, type PublicationLease, type PublicationTarget, type PublicationResult } from './allegro-publication-operation.js'
-import { createPublicationLeaseStore, readPublicationSnapshot, recordPublicationAudit, latestPublicationCommand, persistPublicationObservation, publicationCommandAttemptedAt } from './allegro-publication-store.js'
+import { createPublicationLeaseStore, readPublicationSnapshot, recordPublicationAudit, recordPublicationCommandAuditFenced, latestPublicationCommand, persistPublicationObservation, publicationCommandAttemptedAt } from './allegro-publication-store.js'
 import { lookupPublicationTask, publicationCommandDiagnostic, type PublicationTaskLookup } from './allegro-publication-task.js'
 import { getCommerceHubUser } from './access-auth.js'
 import { reconcileCampaignMemberships, ValidationError } from './campaign-reconciliation-recovery.js'
+import { createRecoveryReadAdapters } from './publication-command-recovery-adapters.js'
+import { isRecoveryConfirmEnabled, parseRecoveryRouteBody, runRecoveryRoute } from './publication-command-recovery-route.js'
+import { createRecoveryDatabase } from './recovery-database.js'
 import { decryptSecret, encryptSecret } from './token-crypto.js'
 import { applyAllegroDesiredStock, resolveAllegroInventoryRows, runStaleZeroStockRecovery, syncAllegroInventoryRows } from './allegro-inventory-sync.js'
 import { assertInventoryExecutionLease, assertInventoryExecutionLeaseOwned, type InventoryExecutionLease } from './inventory-execution-lease.js'
@@ -6383,6 +6386,49 @@ allegroAuth.get(
   },
 )
 
+// Admin-only, explicit-target recovery of a stuck publication command (E2.4 S3).
+// Thin adapter: validation/orchestration live in publication-command-recovery-route.ts and
+// the decision/atomic guarded write in publication-command-recovery.ts. Dry-run by default.
+// READ-ONLY towards Allegro (two GET adapters); never calls the executor or push-status and
+// writes at most one guarded recovery journal event per confirm. Never scheduled.
+allegroAuth.post('/publication-command-recovery', async (context) => {
+  const user = getCommerceHubUser(context)
+  if (user?.role !== 'ADMIN') return context.json({ message: 'Administrator permission is required.' }, 403)
+  const parsed = parseRecoveryRouteBody(await context.req.json().catch(() => null))
+  if (!parsed.ok) return context.json({ message: parsed.message }, 400)
+  const { items, confirm } = parsed.request
+  // Confirm switch (default off): refused before the session, evidence collection, leases or any write.
+  if (confirm && !isRecoveryConfirmEnabled()) {
+    return context.json({ status: 'refused', reason: 'RECOVERY_CONFIRM_DISABLED', message: 'Publication command recovery confirm is disabled on this deployment.' }, 403)
+  }
+  assertAllegroEnvironmentConfiguration()
+  await restoreAllegroSession()
+  await refreshAllegroSessionIfNeeded()
+  if (!currentSession || currentSession.environment !== getAllegroEnvironment()) return context.json({ message: 'Matching Allegro account required' }, 409)
+  const session = currentSession
+  const apiUrl = process.env.ALLEGRO_API_URL
+  if (!process.env.DATABASE_URL || !apiUrl) return context.json({ message: 'Configuration missing' }, 503)
+  if (confirm) assertAllegroWriteSafety()
+  // Recovery-only client: READ COMMITTED pinned for its two-statement transactions (see recovery-database.ts).
+  const database = createRecoveryDatabase(process.env.DATABASE_URL)
+  const readers = createRecoveryReadAdapters({
+    apiUrl, accessToken: session.accessToken,
+    http: (url, init) => allegroFetch(url, init),
+  })
+  const result = await runRecoveryRoute({
+    database,
+    leases: createPublicationLeaseStore(database),
+    scope: { accountId: session.platformAccountId, environment: session.environment },
+    sessionAccountId: session.platformAccountId,
+    actor: user.email,
+    now: () => new Date(),
+    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    fetchTasks: readers.fetchTasks,
+    fetchOffer: readers.fetchOffer,
+  }, { items, confirm })
+  return context.json(result.body, result.status as 200)
+})
+
 // Admin-only, explicit-target campaign membership reconciliation (E2.3).
 // Thin adapter: scoping, evidence rules and the atomic write live in
 // campaign-reconciliation-recovery.ts. Dry-run by default; never scheduled.
@@ -9288,7 +9334,11 @@ export async function executeAllegroPublicationTarget(target: PublicationTarget,
     readRemote: () => readAllegroPublication(target.offerId, session.accessToken),
     persistObservation: observation => persistPublicationObservation(database, target, observation),
     latestCommand: () => latestPublicationCommand(database, target),
-    audit: event => recordPublicationAudit(database, target, event),
+    audit: async (event, lease) => {
+      if (!event.commandId) return recordPublicationAudit(database, target, event)
+      // Command events are fenced by the publication lease the executor runs under.
+      if (!lease || !await recordPublicationCommandAuditFenced(database, target, lease, event)) throw new Error('PUBLICATION_LEASE_LOST')
+    },
     campaignSafe: async () => {
       const response = await allegroFetch(`${apiUrl}/sale/badges?marketplace.id=allegro-hu&offer.id=${encodeURIComponent(target.offerId)}`, {
         method: 'GET', signal: AbortSignal.timeout(10000),

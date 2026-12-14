@@ -1,3 +1,5 @@
+import { PUBLICATION_TERMINAL_STATUSES } from './allegro-publication-operation.js'
+
 export type StockPolicyInput = {
   observedStock: number | null
   desiredStock: number | null
@@ -105,7 +107,7 @@ export type AutoPauseOwnershipDecision = {
   intentId?: string
 }
 
-const TERMINAL_PUBLICATION_STATUSES = new Set(['SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND'])
+const TERMINAL_PUBLICATION_STATUSES = new Set(PUBLICATION_TERMINAL_STATUSES)
 const TERMINAL_STOCK_STATUSES = new Set(['SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND'])
 
 /**

@@ -35,9 +35,10 @@ import {
   persistPublicationObservation,
   publicationCommandAttemptedAt,
   readPublicationSnapshot,
-  recordPublicationAudit,
   savePublicationIntent,
 } from '../src/allegro-publication-store.ts'
+import { recordPublicationAudit } from './support/publication-audit.ts'
+
 import {
   executePublicationOperation,
   type PublicationAdapter,

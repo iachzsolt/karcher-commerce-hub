@@ -74,6 +74,7 @@ COMMERCE_HUB_DATA_CONNECTION_SCHEDULES_ENABLED=false
 COMMERCE_HUB_CATALOG_SYNC_ENABLED=false
 COMMERCE_HUB_PRICE_SCHEDULES_ENABLED=false
 COMMERCE_HUB_CAMPAIGN_AUTOMATION_ENABLED=false
+COMMERCE_HUB_PUBLICATION_RECOVERY_CONFIRM_ENABLED=false
 COMMERCE_HUB_ARUKERESO_PRICING_SYNC_TOKEN=replace-with-random-secret
 ARUKERESO_PUBLIC_FEED_TOKEN=replace-with-url-safe-random-token
 ARUKERESO_AUTO_GENERATE_ENABLED=true
@@ -89,6 +90,13 @@ ARUKERESO_SOURCE_FEED_TIMEOUT_MS=30000
 ARUKERESO_SOURCE_FEED_MAX_BYTES=26214400
 ARUKERESO_SOURCE_FEED_MAX_ATTEMPTS=3
 ```
+
+`COMMERCE_HUB_PUBLICATION_RECOVERY_CONFIRM_ENABLED` (default off) gates only the `confirm: true`
+branch of `POST /auth/allegro/publication-command-recovery`. It is enabled by the exact value `true`
+only (not `TRUE`, `1`, ` true`, `yes`), read per request; when off, confirm returns 403
+`RECOVERY_CONFIRM_DISABLED` before any session, evidence, lease or write. Dry run is unaffected.
+Enable it only for a pilot after the checklist in `docs/ALLEGRO_PUBLICATION_OPERATIONS.md`
+(stuck publication command recovery), and disable it again afterwards.
 
 Multiple origins and email addresses are comma-separated. Email matching is
 case-insensitive. Production startup fails when the Google client ID is

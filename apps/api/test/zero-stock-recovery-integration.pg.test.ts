@@ -27,8 +27,9 @@ import {
   persistPublicationObservation,
   publicationCommandAttemptedAt,
   readPublicationSnapshot,
-  recordPublicationAudit,
 } from '../src/allegro-publication-store.ts'
+import { recordPublicationAudit } from './support/publication-audit.ts'
+
 import {
   executePublicationOperation,
   mapPublicationResultToPushStatus,

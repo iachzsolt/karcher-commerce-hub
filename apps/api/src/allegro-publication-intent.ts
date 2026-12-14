@@ -20,7 +20,7 @@
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
 import type { createDatabase } from '@karcher-commerce-hub/database'
-import { publicationLeaseName, resolvePublicationLease, type PublicationLease } from './allegro-publication-operation.js'
+import { PUBLICATION_TERMINAL_STATUSES_SQL, publicationLeaseName, resolvePublicationLease, type PublicationLease } from './allegro-publication-operation.js'
 import { listingHasProtectingCampaignSql } from './campaign-protection.js'
 
 type Database = ReturnType<typeof createDatabase>
@@ -305,7 +305,7 @@ export async function revertAutomaticEndIntent(
         where e.listing_id = d.listing_id and e.event_type = 'PUBLICATION_OPERATION'
         order by e.occurred_at desc, e.id desc
         limit 1
-      ), 'SUCCESS') in ('SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND')
+      ), 'SUCCESS') in (${sql.raw(PUBLICATION_TERMINAL_STATUSES_SQL)})
     returning d.listing_id::text as listing_id`)
   return result.rows.length === 1
 }

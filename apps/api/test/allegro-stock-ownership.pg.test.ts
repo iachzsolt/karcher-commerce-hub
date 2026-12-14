@@ -14,8 +14,10 @@ import {
 import { beginAutomaticActivateIntent } from '../src/allegro-publication-intent.js'
 import {
   createPublicationLeaseStore, latestPublicationCommand, persistPublicationObservation,
-  readPublicationSnapshot, recordPublicationAudit,
+  readPublicationSnapshot,
 } from '../src/allegro-publication-store.js'
+import { recordPublicationAudit } from './support/publication-audit.ts'
+
 import {
   executePublicationOperation, publicationLeaseName, type PublicationTarget,
 } from '../src/allegro-publication-operation.js'

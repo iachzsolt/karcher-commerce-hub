@@ -2,6 +2,16 @@ import { randomUUID } from 'node:crypto'
 
 export const PUBLICATION_FRESH_MS = 15 * 60 * 1000
 export const PUBLICATION_LEASE_MS = 120_000
+/**
+ * Journal states in which a PUBLICATION_OPERATION command is closed. The single
+ * source for every publication-journal reader. RESOLVED_REMOTE_STATE_ONLY is
+ * written only by the E2.4 recovery (remote state matched, task unavailable):
+ * it closes the command but is neither SUCCESS nor ALLEGRO_TASK_SUCCESS evidence.
+ * The STOCK_OPERATION journal has its own terminal set and must not use this.
+ */
+export const PUBLICATION_TERMINAL_STATUSES: readonly string[] = ['SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND', 'RESOLVED_REMOTE_STATE_ONLY']
+/** SQL literal list of PUBLICATION_TERMINAL_STATUSES (constants only, never user input). */
+export const PUBLICATION_TERMINAL_STATUSES_SQL = PUBLICATION_TERMINAL_STATUSES.map(status => `'${status}'`).join(', ')
 export type PublicationTarget = { listingId: string; offerId: string; accountId: string }
 export type PublicationAction = 'END' | 'ACTIVATE'
 export type PublicationSnapshot = PublicationTarget & {
@@ -150,7 +160,13 @@ export type PublicationAdapter = {
   readRemote: () => Promise<PublicationObservation>
   persistObservation: (observation: PublicationObservation) => Promise<void>
   latestCommand: () => Promise<PublicationCommand | null>
-  audit: (event: PublicationAudit) => Promise<void>
+  /**
+   * `lease` is the publication lease the operation runs under. Every event that
+   * carries a commandId MUST be written fenced by that lease (atomic with its
+   * ownership check); a rejected fenced write throws PUBLICATION_LEASE_LOST.
+   * Events without a commandId (PUBLICATION_CHECK) are not fenced.
+   */
+  audit: (event: PublicationAudit, lease?: PublicationLease) => Promise<void>
   campaignSafe: () => Promise<boolean>
   send: (action: PublicationAction, commandId: string) => Promise<{ accepted: boolean; reason?: string }>
   task: (commandId: string) => Promise<'PENDING' | 'SUCCESS' | 'FAILED'>
@@ -185,14 +201,15 @@ export async function executePublicationOperation(target: PublicationTarget, ada
   let activeCommand: PublicationCommand | null = null
   let dispatchMayHaveStarted = false
   let dispatchAmbiguous = false
-  const operation = async (assertOwned: () => Promise<void>): Promise<PublicationResult> => {
+  const operation = async (assertOwned: () => Promise<void>, heldLease?: PublicationLease): Promise<PublicationResult> => {
+    const audit = (event: PublicationAudit) => adapter.audit(event, heldLease)
     const check = async () => {
       const snapshot = await adapter.readLocal()
       return publicationSafetyReason(target, snapshot, action, options.intentVersion, options.remediation === true) ??
         (snapshot?.legacyPublicationPending && !dispatchMayHaveStarted ? 'LEGACY_PUBLICATION_PENDING' : null)
     }
     const skip = async (reason: string): Promise<PublicationResult> => {
-      await adapter.audit({ action, status: 'SKIPPED_SAFETY', reason })
+      await audit({ action, status: 'SKIPPED_SAFETY', reason })
       return { outcome: 'SKIPPED_SAFETY', reason }
     }
     const observe = async () => {
@@ -226,7 +243,7 @@ export async function executePublicationOperation(target: PublicationTarget, ada
             taskResult = await adapter.task(command.commandId).catch(() => 'PENDING' as const)
             if (taskResult === 'PENDING' && attempt < attempts - 1) continue
           }
-          await adapter.audit({ action, status: 'SUCCESS', commandId: command?.commandId,
+          await audit({ action, status: 'SUCCESS', commandId: command?.commandId,
             ...(command ? {
               intentId: command.intentId ?? null,
               commandEvidence: taskResult === 'SUCCESS' ? 'ALLEGRO_TASK_SUCCESS' as const : 'REMOTE_STATE_ONLY' as const,
@@ -239,12 +256,12 @@ export async function executePublicationOperation(target: PublicationTarget, ada
           await assertOwned()
           const state = await adapter.task(command.commandId)
           if (state === 'FAILED') {
-            await adapter.audit({ action: command.action, status: 'FAILED', commandId: command.commandId,
+            await audit({ action: command.action, status: 'FAILED', commandId: command.commandId,
               intentId: command.intentId ?? null, reason: 'ALLEGRO_TASK_FAILED' })
             return { outcome: 'FAILED', commandId: command.commandId, reason: 'ALLEGRO_TASK_FAILED' }
           }
           if (state === 'SUCCESS' && command.action !== action) {
-            await adapter.audit({ action: command.action, status: 'SUCCESS', commandId: command.commandId,
+            await audit({ action: command.action, status: 'SUCCESS', commandId: command.commandId,
               intentId: command.intentId ?? null, commandEvidence: 'ALLEGRO_TASK_SUCCESS', taskResult: state,
               reason: 'PREVIOUS_OPERATION_COMPLETED' })
             return skip('PREVIOUS_OPERATION_COMPLETED_RECHECK_INTENT')
@@ -255,7 +272,7 @@ export async function executePublicationOperation(target: PublicationTarget, ada
       const diagnostic = command && adapter.describeCommand
         ? await adapter.describeCommand(command, dispatchAmbiguous).catch(() => null)
         : null
-      await adapter.audit({ action: command?.action ?? action, status: 'PENDING', commandId: command?.commandId,
+      await audit({ action: command?.action ?? action, status: 'PENDING', commandId: command?.commandId,
         ...(command ? { intentId: command.intentId ?? null } : {}),
         reason: 'BOUNDED_VERIFICATION_TIMEOUT', publicationStatus: last?.status,
         ...(diagnostic ? { diagnostic } : {}) })
@@ -269,7 +286,7 @@ export async function executePublicationOperation(target: PublicationTarget, ada
       const reason = publicationSafetyReason(target, local, action, options.intentVersion, options.remediation === true)
       if (reason || !local) return skip(reason ?? 'LISTING_MISSING')
       const previous = await adapter.latestCommand()
-      if (previous && !['SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND'].includes(previous.status)) {
+      if (previous && !PUBLICATION_TERMINAL_STATUSES.includes(previous.status)) {
         activeCommand = previous
         dispatchMayHaveStarted = true
         // Even after runtime death/lease expiry, do not create a second command.
@@ -277,12 +294,12 @@ export async function executePublicationOperation(target: PublicationTarget, ada
       }
       if (local.legacyPublicationPending) return skip('LEGACY_PUBLICATION_PENDING')
       if (!options.remediation && publicationMatches(action, local.cachedPublication) && publicationObservationIsFresh(local.observedAt, options.now)) {
-        await adapter.audit({ action, status: 'CACHED_MATCH', publicationStatus: local.cachedPublication!, observedAt: local.observedAt!.toISOString() })
+        await audit({ action, status: 'CACHED_MATCH', publicationStatus: local.cachedPublication!, observedAt: local.observedAt!.toISOString() })
         return { outcome: 'ALREADY_FIXED', publicationStatus: local.cachedPublication! }
       }
       const observation = await observe()
       if (publicationMatches(action, observation.status)) {
-        await adapter.audit({ action, status: 'AUTHORITATIVE_MATCH', publicationStatus: observation.status, observedAt: observation.observedAt.toISOString() })
+        await audit({ action, status: 'AUTHORITATIVE_MATCH', publicationStatus: observation.status, observedAt: observation.observedAt.toISOString() })
         return { outcome: 'ALREADY_FIXED', publicationStatus: observation.status }
       }
       if (observation.status === 'ACTIVATING' && action === 'ACTIVATE') return await verify(null)
@@ -292,7 +309,7 @@ export async function executePublicationOperation(target: PublicationTarget, ada
       if (options.remediation) {
         const prewrite = await observe()
         if (publicationMatches(action, prewrite.status)) {
-          await adapter.audit({ action, status: 'AUTHORITATIVE_MATCH', publicationStatus: prewrite.status, observedAt: prewrite.observedAt.toISOString() })
+          await audit({ action, status: 'AUTHORITATIVE_MATCH', publicationStatus: prewrite.status, observedAt: prewrite.observedAt.toISOString() })
           return { outcome: 'ALREADY_FIXED', publicationStatus: prewrite.status }
         }
         if (prewrite.status !== 'ACTIVE') return skip('UNEXPECTED_PUBLICATION_STATE')
@@ -306,11 +323,11 @@ export async function executePublicationOperation(target: PublicationTarget, ada
       // Persist before dispatch: a crash or network timeout leaves an unresolved
       // command ID for read-only recovery, never a reason for blind resubmission.
       // The command is bound to the intent it was created for.
-      await adapter.audit({ action, status: 'ATTEMPTED', commandId, intentId })
+      await audit({ action, status: 'ATTEMPTED', commandId, intentId })
       await assertOwned()
       const changedBeforeSend = await check()
       if (changedBeforeSend) {
-        await adapter.audit({ action, status: 'CANCELLED_BEFORE_SEND', commandId, intentId, reason: changedBeforeSend })
+        await audit({ action, status: 'CANCELLED_BEFORE_SEND', commandId, intentId, reason: changedBeforeSend })
         return skip(changedBeforeSend)
       }
       let sent: { accepted: boolean; reason?: string }
@@ -320,19 +337,23 @@ export async function executePublicationOperation(target: PublicationTarget, ada
       }
       catch {
         dispatchAmbiguous = true
-        await adapter.audit({ action, status: 'PENDING', commandId, intentId, reason: 'DISPATCH_RESULT_UNKNOWN' })
+        await audit({ action, status: 'PENDING', commandId, intentId, reason: 'DISPATCH_RESULT_UNKNOWN' })
         return await verify(activeCommand)
       }
       if (!sent.accepted) {
-        await adapter.audit({ action, status: 'FAILED', commandId, intentId, reason: sent.reason })
+        await audit({ action, status: 'FAILED', commandId, intentId, reason: sent.reason })
         return { outcome: 'FAILED', commandId, reason: sent.reason }
       }
-      await adapter.audit({ action, status: 'PENDING', commandId, intentId, reason: 'COMMAND_ACCEPTED' })
+      await audit({ action, status: 'PENDING', commandId, intentId, reason: 'COMMAND_ACCEPTED' })
       return await verify(activeCommand)
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'PUBLICATION_CHECK_FAILED'
+      // Lease lost (or a fenced journal write rejected): this holder may no longer write ANY
+      // journal row and must not make another external call. The command stays exactly as a
+      // crash at this point would leave it; the successor's verify(previous) covers it.
+      if (reason === 'PUBLICATION_LEASE_LOST') return { outcome: 'SKIPPED_SAFETY', reason, commandId: activeCommand?.commandId }
       const safety = ['PUBLICATION_LEASE_LOST', 'MAPPING_OR_SCOPE_CHANGED', 'DESIRED_INTENT_CHANGED', 'DUPLICATE_SKU', 'CAMPAIGN_OWNERSHIP', 'PRODUCT_INACTIVE', 'FRESH_MANUAL_INTENT', 'LEGACY_PUBLICATION_PENDING'].includes(reason)
-      await adapter.audit({ action: activeCommand?.action ?? action, status: activeCommand ? dispatchMayHaveStarted ? 'PENDING' : 'CANCELLED_BEFORE_SEND' : safety ? 'SKIPPED_SAFETY' : 'REMOTE_UNAVAILABLE',
+      await audit({ action: activeCommand?.action ?? action, status: activeCommand ? dispatchMayHaveStarted ? 'PENDING' : 'CANCELLED_BEFORE_SEND' : safety ? 'SKIPPED_SAFETY' : 'REMOTE_UNAVAILABLE',
         commandId: activeCommand?.commandId, ...(activeCommand ? { intentId: activeCommand.intentId ?? null } : {}), reason }).catch(() => undefined)
       return { outcome: safety ? 'SKIPPED_SAFETY' : 'REMOTE_UNAVAILABLE', reason, commandId: activeCommand?.commandId }
     }
@@ -349,9 +370,9 @@ export async function executePublicationOperation(target: PublicationTarget, ada
     // Caller-owned lease: renew (never acquire/release); an expired or taken-over holder stops.
     return operation(async () => {
       if (!await adapter.leases.renew(held.name, held.owner)) throw new Error('PUBLICATION_LEASE_LOST')
-    })
+    }, options.lease)
   }
-  const run = await withPublicationLease<PublicationResult>(adapter.leases, target, assertOwned => operation(assertOwned))
+  const run = await withPublicationLease<PublicationResult>(adapter.leases, target, (assertOwned, lease) => operation(assertOwned, lease))
   if (run) return run
   await adapter.audit({ action, status: 'SKIPPED_SAFETY', reason: 'PUBLICATION_OPERATION_BUSY' }).catch(() => undefined)
   return { outcome: 'SKIPPED_SAFETY', reason: 'PUBLICATION_OPERATION_BUSY' }

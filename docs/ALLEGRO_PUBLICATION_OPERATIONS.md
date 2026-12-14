@@ -259,3 +259,78 @@ as serialized interleavings rather than parallel sessions (row-lock waits and
 READ COMMITTED re-evaluation of concurrent UPDATEs are not exercised); PGlite's
 PostgreSQL major version can differ from Neon's; queries go through drizzle's
 PGlite driver instead of the Neon HTTP driver.
+
+### Stuck publication command recovery (E2.4): operational rules
+
+`POST /auth/allegro/publication-command-recovery` (admin only, dry run by default) closes a stuck
+publication command with a distinct terminal journal row (`RESOLVED_REMOTE_STATE_ONLY`, or
+`SUCCESS`/`FAILED` when Allegro's task report proves it). Its guarded write is a two-statement
+transaction (`database.batch`, READ COMMITTED): statement 1 locks the lease row and then the
+desired-state row, statement 2 re-validates lease, scope, desired version and the latest journal row
+on a fresh snapshot and inserts. That makes it safe against every writer that takes the lease. It
+cannot protect against a writer that bypasses the lease, hence these rules:
+
+1. No pre-S2b build (any build before the fenced journal writer) may be running while confirm is
+   enabled. Drain old instances and in-flight publication operations first.
+2. Confirm stays unavailable until that is verified (see the checks below). Dry run is read-only
+   and always safe.
+3. Roll back only with the compat build (`rollback-compat.patch`: the new terminal state is
+   recognized, nothing else changes), never plain b1ce4a8.
+4. No manual SQL that inserts `PUBLICATION_OPERATION` rows or touches `scheduler_leases` for
+   `allegro-publication:*` leases.
+5. Every future writer of command-carrying `PUBLICATION_OPERATION` rows must use
+   `recordPublicationCommandAuditFenced` (or a lease-guarded statement); `recordPublicationAudit`
+   throws for command events.
+
+Read-only verification before enabling confirm (and again after each deploy):
+
+```sql
+-- 1. no live publication lease (a live row means an executor or recovery is running right now)
+select name, owner_id, locked_until from scheduler_leases
+where name like 'allegro-publication:%' and locked_until > now();
+
+-- 2. no command row written by unfenced code since the fenced build was deployed
+--    (:deployed_at = time the fenced build went live). Recovery/revert rows have their own source.
+select id, listing_id, new_value, occurred_at from allegro_change_events
+where event_type = 'PUBLICATION_OPERATION' and source = 'COMMERCE_HUB_PUBLICATION'
+  and metadata_json::jsonb ->> 'commandId' is not null
+  and coalesce(metadata_json::jsonb ->> 'fenced', 'false') <> 'true'
+  and occurred_at > :deployed_at;
+```
+
+Both must return no rows. The `fenced: true` marker is written by every executor command row since
+S3B. Deno Deploy's documentation does not state how long an old deployment keeps serving after a new
+one is promoted, so absence of unfenced rows over a period longer than the longest publication
+operation (plus the 120 s lease) is the practical evidence; an unprovable drain blocks enabling
+confirm. There is no existing environment-free kill switch for the route; propose a default-off
+confirm flag before S4 (not added without approval).
+
+#### Confirm switch and S4 preflight (E2.4)
+
+Confirm is off unless `COMMERCE_HUB_PUBLICATION_RECOVERY_CONFIRM_ENABLED` is exactly `true`
+(default `false`; see docs/DEPLOYMENT.md). Recovery's two-statement transactions use a dedicated
+READ COMMITTED client (`apps/api/src/recovery-database.ts`); the shared `createDatabase` client is
+unchanged. Preflight, in order:
+
+1. Deploy with the flag off (or unset). Note the deploy time (Deno Deploy dashboard; the API has no
+   build/commit marker: `/` only returns `version: 0.1.0`).
+2. Pause everything that can write `PUBLICATION_OPERATION` rows (executor paths): the data-connection
+   inventory automation (`COMMERCE_HUB_DATA_CONNECTION_SCHEDULES_ENABLED`, already off) and any manual
+   inventory refresh run, because stale zero-stock recovery and publication intents dispatch END/ACTIVATE
+   through the executor; and no manual `/push-status` use. Price schedules
+   (`COMMERCE_HUB_PRICE_SCHEDULES_ENABLED`), campaign automation (`COMMERCE_HUB_CAMPAIGN_AUTOMATION_ENABLED`)
+   and catalog sync do not write the publication journal themselves; keep them as they are, but the
+   whole scheduler layer (`COMMERCE_HUB_SCHEDULERS_ENABLED`, `COMMERCE_HUB_DENO_CRON_ENABLED`) is the
+   simplest single pause. No manual operations during the window.
+3. Run the two read-only checks of the previous section at deploy+5, +15 and +30 minutes: no live
+   `allegro-publication:*` lease, and no command row from source `COMMERCE_HUB_PUBLICATION` without
+   `fenced: true` since the deploy time.
+4. Observation window: at least 30 minutes after deploy. Basis: lease 120 s (`PUBLICATION_LEASE_MS`), executor
+   verify loop up to ~42 s, 10 s per Allegro call, so one old operation ends within ~3-4 minutes; the window
+   is ~8x that and covers two 15-minute cron cycles, so a surviving old scheduled instance would have had
+   at least one chance to write.
+5. Only then set the flag to `true` for the pilot (one item per confirm), and set it back to `false`.
+6. Rollback: the compat build (`rollback-compat.patch`), never plain b1ce4a8; set the flag to `false` first.
+
+Absence of unfenced rows is evidence, not proof, that old instances have ended: an old isolate that
+simply made no write during the window would look identical.

@@ -1,6 +1,6 @@
 import { and, desc, eq, gt, isNull, lte, sql } from 'drizzle-orm'
 import { allegroChangeEvents, createDatabase, listingDesiredStates, listingRemoteStates, platformAccounts, platformListings, platforms, products, schedulerLeases } from '@karcher-commerce-hub/database'
-import { PUBLICATION_LEASE_MS, type PublicationAudit, type PublicationCommand, type PublicationLeaseStore, type PublicationObservation, type PublicationSnapshot, type PublicationTarget } from './allegro-publication-operation.js'
+import { PUBLICATION_LEASE_MS, resolvePublicationLease, type PublicationAudit, type PublicationLease, type PublicationCommand, type PublicationLeaseStore, type PublicationObservation, type PublicationSnapshot, type PublicationTarget } from './allegro-publication-operation.js'
 
 import { listingHasProtectingCampaignSql } from './campaign-protection.js'
 
@@ -56,12 +56,50 @@ export async function readPublicationSnapshot(database: Database, listingId: str
   return row ?? null
 }
 
+/**
+ * Unfenced journal write for events WITHOUT a command (PUBLICATION_CHECK rows).
+ * A command-carrying event (PUBLICATION_OPERATION) must be written by
+ * recordPublicationCommandAuditFenced so a holder that lost its lease cannot append rows.
+ */
 export async function recordPublicationAudit(database: Database, target: PublicationTarget, event: PublicationAudit) {
+  if (event.commandId) throw new Error('PUBLICATION_COMMAND_AUDIT_MUST_BE_FENCED')
   await database.insert(allegroChangeEvents).values({
     listingId: target.listingId, eventType: event.commandId ? 'PUBLICATION_OPERATION' : 'PUBLICATION_CHECK',
     source: 'COMMERCE_HUB_PUBLICATION', oldValue: event.action, newValue: event.status,
     metadataJson: JSON.stringify({ ...event, offerId: target.offerId, accountId: target.accountId }), occurredAt: sql`now()`,
   })
+}
+
+/**
+ * Fenced PUBLICATION_OPERATION write: ONE statement that inserts only while the caller still
+ * owns the publication lease. The lease row is locked FOR UPDATE and `locked_until >
+ * clock_timestamp()` is evaluated after that lock, so no successor can acquire, renew or
+ * release the lease between the check and the insert (they block on the row lock until this
+ * statement commits). The listing must still map to this offer/account and be unarchived.
+ * Returns false (nothing written) when any of that no longer holds: the caller must treat it
+ * as PUBLICATION_LEASE_LOST. occurred_at is clock_timestamp(), i.e. the write time after any
+ * lock wait, never the (earlier) statement/transaction start.
+ * Real-PG evidence (S3B f1/f2): a lock wait on the lease row ends with the clock test evaluated
+ * AFTER the wait (an expired, un-extended lease is rejected; an extended one is accepted).
+ * `fenced: true` in the metadata lets an operator detect command rows written by unfenced
+ * (pre-S2b) code: see docs/ALLEGRO_PUBLICATION_OPERATIONS.md.
+ */
+export async function recordPublicationCommandAuditFenced(database: Database, target: PublicationTarget,
+  lease: PublicationLease, event: PublicationAudit): Promise<boolean> {
+  if (!event.commandId || !event.action) throw new Error('PUBLICATION_COMMAND_AUDIT_REQUIRES_COMMAND')
+  const held = resolvePublicationLease(lease)
+  if (!held || held.target.listingId !== target.listingId || held.target.offerId !== target.offerId || held.target.accountId !== target.accountId) return false
+  const metadata = JSON.stringify({ ...event, offerId: target.offerId, accountId: target.accountId, fenced: true })
+  const result = await database.execute(sql`
+    insert into allegro_change_events(listing_id,event_type,source,old_value,new_value,metadata_json,occurred_at)
+    select pl.id,'PUBLICATION_OPERATION','COMMERCE_HUB_PUBLICATION',${event.action},${event.status},${metadata},clock_timestamp()
+    from (select sl.locked_until from scheduler_leases sl
+          where sl.name=${held.name} and sl.owner_id=${held.owner}::uuid for update) l
+    join platform_listings pl on pl.id=${target.listingId}::uuid and pl.external_listing_id=${target.offerId}
+      and pl.account_id=${target.accountId}::uuid and pl.archived_at is null
+    where l.locked_until > clock_timestamp()
+    returning id`)
+  return result.rows.length === 1
 }
 
 export async function latestPublicationCommand(database: Database, target: PublicationTarget): Promise<PublicationCommand | null> {

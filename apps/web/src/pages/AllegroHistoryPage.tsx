@@ -444,6 +444,10 @@ function formatEventValue(event: AllegroHistoryEvent, value: string | null) {
     return value ? STATUS_LABELS[value] ?? value : '—'
   }
 
+  if (event.eventType === 'PUBLICATION_OPERATION' && value === 'RESOLVED_REMOTE_STATE_ONLY') {
+    return 'Lezárva (csak távoli állapot)'
+  }
+
   if (event.eventType === 'SYNC') {
     if (!value) return '—'
 
@@ -506,6 +510,10 @@ function getEventPresentation(event: AllegroHistoryEvent) {
         tone: hasStockChange ? 'stock' : 'sync',
       }
     }
+    case 'PUBLICATION_OPERATION':
+      return event.newValue === 'RESOLVED_REMOTE_STATE_ONLY'
+        ? { label: 'Állapot', title: 'Lezárva (csak távoli állapot alapján, nem Allegro-feladat)', tone: 'status' }
+        : { label: 'Változás', title: 'Az ajánlat adata megváltozott', tone: 'default' }
     default:
       return { label: 'Változás', title: 'Az ajánlat adata megváltozott', tone: 'default' }
   }
@@ -518,6 +526,7 @@ function formatSource(source: string) {
   if (source === 'AUTOMATION') return 'Automatika'
   if (source === 'INVENTORY_AUTOMATION') return 'Készletautomatika'
   if (source === 'MANUAL') return 'Kézi művelet'
+  if (source === 'COMMERCE_HUB_PUBLICATION_RECOVERY') return 'Publikációs helyreállítás'
 
   return source
 }

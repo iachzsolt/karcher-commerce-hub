@@ -36,6 +36,26 @@ async function applyMigrations(pg: PGlite, tags: string[]) {
   }
 }
 
+/**
+ * drizzle's pglite driver has no `batch`; neon-http's does (one HTTP request = one non-interactive
+ * READ COMMITTED transaction, statements run in order, any error rolls everything back). This
+ * equivalent runs the raw SQL statements in order inside one PGlite transaction (BEGIN..COMMIT).
+ * PGlite is single-connection, so it proves atomicity/rollback/order, NOT lock waits or snapshots
+ * (those are verified on real PostgreSQL, see the S3B report).
+ */
+export function withBatch<T extends object>(db: T, pg: PGlite): T & { batch: (queries: unknown[]) => Promise<Array<{ rows: unknown[] }>> } {
+  const batch = async (queries: unknown[]) => pg.transaction(async tx => {
+    const results: Array<{ rows: unknown[] }> = []
+    for (const query of queries) {
+      const built = (query as { getQuery: () => { sql: string; params: unknown[] } }).getQuery()
+      const result = await tx.query(built.sql, built.params)
+      results.push({ rows: result.rows })
+    }
+    return results
+  })
+  return Object.assign(db, { batch })
+}
+
 export type TestDatabase = {
   pg: PGlite
   db: Database
@@ -57,7 +77,7 @@ export async function createTestDatabase(options: { stopBefore?: string } = {}):
 
   return {
     pg,
-    db: drizzle({ client: pg }) as unknown as Database,
+    db: withBatch(drizzle({ client: pg }), pg) as unknown as Database,
     migrateRest: async () => {
       if (cut >= 0) await applyMigrations(pg, tags.slice(cut))
     },
