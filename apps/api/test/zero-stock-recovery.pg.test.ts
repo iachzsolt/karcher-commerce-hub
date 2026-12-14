@@ -1,5 +1,5 @@
 /*
- * Behavioral coverage for recoverStaleAutoPauseForZeroStock against real
+ * Behavioral coverage for recoverStaleAutoPauseForZeroStockBound against real
  * PostgreSQL (PGlite, all migrations applied) and real journal writers.
  *
  * This tests the atomic recovery primitive that clears stale stock_auto_paused
@@ -15,7 +15,8 @@ import {
 } from './support/postgres.ts'
 import {
   beginAutomaticActivateIntent,
-  recoverStaleAutoPauseForZeroStock,
+  recoverStaleAutoPauseForZeroStockBound,
+  type ZeroStockInventoryBinding,
   classifyPublicationOwnership,
   type ZeroStockRecoverySnapshot,
   type ZeroStockRecoveryResult,
@@ -144,6 +145,27 @@ async function seedZeroStockAutoPaused(pg: TestDb['pg'], db: TestDb['db']) {
   return { seeded, intentId, snapshot }
 }
 
+/**
+ * Seed exactly what the inventory-source binding predicate requires for the
+ * listing's product: an active INVENTORY connection, a latest SUCCESS import
+ * (rows_imported > 0, finished recently) and no stock > 0 source item for
+ * (connection, sku) (a missing item means zero).
+ */
+async function seedInventoryBinding(pg: TestDb['pg'], listingId: string): Promise<ZeroStockInventoryBinding> {
+  const { rows } = await pg.query<{ sku: string }>(
+    `select pr.sku from platform_listings pl join products pr on pr.id = pl.product_id where pl.id = $1`, [listingId])
+  const connectionId = randomUUID()
+  await pg.query(
+    `insert into data_connections (id, name, source_type, purpose, is_active) values ($1, 'Test source', 'GOOGLE_SHEETS', 'INVENTORY', true)`,
+    [connectionId])
+  const importRunId = randomUUID()
+  await pg.query(
+    `insert into inventory_import_runs (id, connection_id, status, rows_read, rows_imported, started_at, finished_at)
+     values ($1, $2, 'SUCCESS', 2, 2, now() - interval '3 minutes', now() - interval '2 minutes')`,
+    [importRunId, connectionId])
+  return { connectionId, sku: rows[0].sku, importRunId }
+}
+
 const scopeOf = (seeded: Awaited<ReturnType<typeof seedListing>>) => ({
   accountId: seeded.accountId, environment: seeded.environment,
 })
@@ -157,7 +179,7 @@ async function runRecovery(
   target: PublicationTarget,
 ): Promise<ZeroStockRecoveryResult | null> {
   return withPublicationLease(createPublicationLeaseStore(db), target, async (_assertOwned, lease) => {
-    return recoverStaleAutoPauseForZeroStock(db, listingId, snapshot, scope, lease)
+    return recoverStaleAutoPauseForZeroStockBound(db, listingId, snapshot, scope, lease, await seedInventoryBinding(harness.pg, listingId))
   })
 }
 
@@ -171,7 +193,7 @@ after(async () => {
   await harness.close()
 })
 
-describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
+describe('recoverStaleAutoPauseForZeroStockBound (PGlite)', () => {
 
   it('successful atomic recovery + audit with correct ownership and evidence', async () => {
     const { seeded, intentId, snapshot } = await seedZeroStockAutoPaused(harness.pg, harness.db)
@@ -988,7 +1010,7 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
       const before = await readDesired(harness.pg, seeded.listingId)
       const result = await withPublicationLease(createPublicationLeaseStore(harness.db), target, async (_assertOwned, lease) => {
         await harness.pg.query(`delete from scheduler_leases where name = $1`, [publicationLeaseName(target)])
-        return recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease)
+        return recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, await seedInventoryBinding(harness.pg, seeded.listingId))
       })
       assert.equal(result, null)
       await assertUntouched(seeded, before)
@@ -1001,7 +1023,7 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
       const result = await withPublicationLease(createPublicationLeaseStore(harness.db), target, async (_assertOwned, lease) => {
         await harness.pg.query(`update scheduler_leases set locked_until = now() - interval '1 second' where name = $1`,
           [publicationLeaseName(target)])
-        return recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease)
+        return recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, await seedInventoryBinding(harness.pg, seeded.listingId))
       })
       assert.equal(result, null)
       await assertUntouched(seeded, before)
@@ -1015,7 +1037,7 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
         await harness.pg.query(
           `update scheduler_leases set owner_id = $2, locked_until = now() + interval '1 hour' where name = $1`,
           [publicationLeaseName(target), randomUUID()])
-        return recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease)
+        return recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, await seedInventoryBinding(harness.pg, seeded.listingId))
       })
       assert.equal(result, null)
       await assertUntouched(seeded, before)
@@ -1037,7 +1059,7 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
       assert.ok(captured)
       assert.equal(resolvePublicationLease(captured), null, 'released handle no longer resolves')
       await assert.rejects(
-        recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), captured),
+        recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), captured, await seedInventoryBinding(harness.pg, seeded.listingId)),
         /PUBLICATION_LEASE_INVALID/)
       await assertUntouched(seeded, before)
     })
@@ -1051,19 +1073,19 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
       // Different listing (same account).
       await withPublicationLease(store, targetOf(other), async (_assertOwned, lease) => {
         await assert.rejects(
-          recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease),
+          recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, await seedInventoryBinding(harness.pg, seeded.listingId)),
           /PUBLICATION_LEASE_INVALID/)
       })
       // Same listing, different offer.
       await withPublicationLease(store, { ...targetOf(seeded), offerId: 'OTHER-OFFER' }, async (_assertOwned, lease) => {
         await assert.rejects(
-          recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease),
+          recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, await seedInventoryBinding(harness.pg, seeded.listingId)),
           /PUBLICATION_LEASE_INVALID/)
       })
       // Same listing/offer, different account than the scope.
       await withPublicationLease(store, { ...targetOf(seeded), accountId: randomUUID() }, async (_assertOwned, lease) => {
         await assert.rejects(
-          recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease),
+          recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, await seedInventoryBinding(harness.pg, seeded.listingId)),
           /PUBLICATION_LEASE_INVALID/)
       })
       await assertUntouched(seeded, before)
@@ -1085,9 +1107,10 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
           Object.create(lease),
           null, undefined, 'lease', 42,
         ]
+        const binding = await seedInventoryBinding(harness.pg, seeded.listingId)
         for (const forged of forgeries) {
           await assert.rejects(
-            recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), forged as PublicationLease),
+            recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), forged as PublicationLease, binding),
             /PUBLICATION_LEASE_INVALID/)
         }
       })
@@ -1111,7 +1134,7 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
         assert.throws(() => { (resolved.target as { listingId: string }).listingId = randomUUID() }, TypeError)
         assert.equal(resolved.name, publicationLeaseName(target))
         assert.deepEqual({ ...resolved.target }, target)
-        return recoverStaleAutoPauseForZeroStock(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease)
+        return recoverStaleAutoPauseForZeroStockBound(harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, await seedInventoryBinding(harness.pg, seeded.listingId))
       })
       assert.ok(result, 'valid handle still authorizes recovery after failed tampering')
       const after = await readDesired(harness.pg, seeded.listingId)
@@ -1252,5 +1275,102 @@ describe('recoverStaleAutoPauseForZeroStock (PGlite)', () => {
     assert.equal(audits[0].metadata.commandId, result.commandId)
     assert.equal(audits[0].metadata.offerId, seeded.offerId)
     assert.equal(audits[0].metadata.accountId, seeded.accountId)
+  })
+})
+
+describe('recoverStaleAutoPauseForZeroStockBound: binding is mandatory (production-facing API)', () => {
+  const targetFor = (s: Awaited<ReturnType<typeof seedListing>>): PublicationTarget =>
+    ({ accountId: s.accountId, listingId: s.listingId, offerId: s.offerId })
+
+  async function attempt(bindingOf: (seeded: Awaited<ReturnType<typeof seedListing>>) => Promise<unknown>) {
+    const { seeded, snapshot } = await seedZeroStockAutoPaused(harness.pg, harness.db)
+    const before = await readDesired(harness.pg, seeded.listingId)
+    const result = await withPublicationLease(createPublicationLeaseStore(harness.db), targetFor(seeded), async (_assertOwned, lease) => {
+      const binding = await bindingOf(seeded)
+      return recoverStaleAutoPauseForZeroStockBound(
+        harness.db, seeded.listingId, snapshot, scopeOf(seeded), lease, binding as ZeroStockInventoryBinding)
+    })
+    return { seeded, before, result }
+  }
+
+  async function assertNoRecovery(seeded: Awaited<ReturnType<typeof seedListing>>, before: Awaited<ReturnType<typeof readDesired>>) {
+    const after = await readDesired(harness.pg, seeded.listingId)
+    assert.deepEqual(after, before, 'desired state unchanged')
+    const audits = (await journal(harness.pg, seeded.listingId)).filter(e => e.event_type === 'OWNERSHIP')
+    assert.equal(audits.length, 0, 'no OWNERSHIP audit')
+  }
+
+  const addConnection = async (purpose: string, active: boolean) => {
+    const id = randomUUID()
+    await harness.pg.query(
+      `insert into data_connections (id, name, source_type, purpose, is_active) values ($1, 'Test source', 'GOOGLE_SHEETS', $2, $3)`,
+      [id, purpose, active])
+    return id
+  }
+  const addImport = (connectionId: string) => harness.pg.query(
+    `insert into inventory_import_runs (id, connection_id, status, rows_read, rows_imported, started_at, finished_at)
+     values ($1, $2, 'SUCCESS', 2, 2, now() - interval '3 minutes', now() - interval '2 minutes')`,
+    [randomUUID(), connectionId])
+
+  const malformed: Array<[string, (valid: ZeroStockInventoryBinding) => unknown]> = [
+    ['undefined', () => undefined],
+    ['null', () => null],
+    ['empty object', () => ({})],
+    ['non-UUID connectionId', v => ({ ...v, connectionId: 'not-a-uuid' })],
+    ['empty sku', v => ({ ...v, sku: '' })],
+    ['whitespace sku', v => ({ ...v, sku: '   ' })],
+    ['non-UUID importRunId', v => ({ ...v, importRunId: 'not-a-uuid' })],
+  ]
+  for (const [name, mutate] of malformed) {
+    it(`${name} binding returns null and writes nothing`, async () => {
+      const { seeded, before, result } = await attempt(async s => mutate(await seedInventoryBinding(harness.pg, s.listingId)))
+      assert.equal(result, null)
+      await assertNoRecovery(seeded, before)
+    })
+  }
+
+  it('well-formed binding to a non-existent connection returns null and writes nothing', async () => {
+    const { seeded, before, result } = await attempt(async s => ({
+      ...(await seedInventoryBinding(harness.pg, s.listingId)), connectionId: randomUUID(), importRunId: null,
+    }))
+    assert.equal(result, null)
+    await assertNoRecovery(seeded, before)
+  })
+
+  it('well-formed binding to an inactive connection returns null and writes nothing', async () => {
+    const { seeded, before, result } = await attempt(async s => {
+      const connectionId = await addConnection('INVENTORY', false)
+      await addImport(connectionId)
+      const { sku } = await seedInventoryBinding(harness.pg, s.listingId)
+      return { connectionId, sku }
+    })
+    assert.equal(result, null)
+    await assertNoRecovery(seeded, before)
+  })
+
+  it('well-formed binding to a non-INVENTORY connection returns null and writes nothing', async () => {
+    const { seeded, before, result } = await attempt(async s => {
+      const connectionId = await addConnection('PRICING', true)
+      await addImport(connectionId)
+      const { sku } = await seedInventoryBinding(harness.pg, s.listingId)
+      return { connectionId, sku }
+    })
+    assert.equal(result, null)
+    await assertNoRecovery(seeded, before)
+  })
+
+  it('positive control: the valid binding authorizes recovery', async () => {
+    const { seeded, result } = await attempt(s => seedInventoryBinding(harness.pg, s.listingId))
+    assert.ok(result, 'valid binding recovers')
+    const after = await readDesired(harness.pg, seeded.listingId)
+    assert.equal(after.stock_auto_paused, false)
+    assert.equal(after.publication_intent_id, result.newIntentId)
+    const audits = (await journal(harness.pg, seeded.listingId)).filter(e => e.event_type === 'OWNERSHIP')
+    assert.equal(audits.length, 1)
+  })
+
+  it('the module exports no unbound recovery function', async () => {
+    const names = Object.keys(await import('../src/allegro-publication-intent.ts')).filter(k => /recover/i.test(k))
+    assert.deepEqual(names, ['recoverStaleAutoPauseForZeroStockBound'])
   })
 })

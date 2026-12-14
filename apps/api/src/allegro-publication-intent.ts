@@ -405,13 +405,13 @@ export type ZeroStockRecoveryResult = {
  * This allows the inventory integration (E2.2.A.2) to hold the same lease
  * across fresh observation, atomic recovery, and END dispatch without gaps.
  */
-export async function recoverStaleAutoPauseForZeroStock(
+async function recoverStaleAutoPauseCore(
   database: Database,
   listingId: string,
   snapshot: ZeroStockRecoverySnapshot,
   scope: OwnershipScope,
   lease: PublicationLease,
-  binding?: ZeroStockInventoryBinding,
+  binding: ZeroStockInventoryBinding,
 ): Promise<ZeroStockRecoveryResult | null> {
   const snap = snapshot
 
@@ -440,7 +440,7 @@ export async function recoverStaleAutoPauseForZeroStock(
 
   // Inventory-source binding (see recoverStaleAutoPauseForZeroStockBound).
   // Evaluated inside the same statement as the write, against the same snapshot.
-  const bindingPredicate = binding ? sql`
+  const bindingPredicate = sql`
         and exists (
           select 1 from data_connections dc
           where dc.id = ${binding.connectionId}::uuid
@@ -471,7 +471,7 @@ export async function recoverStaleAutoPauseForZeroStock(
           where isi.connection_id = ${binding.connectionId}::uuid
             and isi.sku = ${binding.sku}
             and isi.stock > 0
-        )` : sql``
+        )`
 
   // 2. Atomic recovery with full CAS and in-statement lease ownership.
   const result = await database.execute(sql`
@@ -626,7 +626,7 @@ export async function recoverStaleAutoPauseForZeroStock(
           'commandId', (select command_id from evidence),
           'offerId', (select offer_id from evidence),
           'accountId', (select account_id from evidence),
-          'inventoryConnectionId', ${binding?.connectionId ?? null}::text,
+          'inventoryConnectionId', ${binding.connectionId}::text,
           'inventoryImportRunId', ${binding?.importRunId ?? null}::text
         )::text, (select t from ts)
       from recovered
@@ -652,9 +652,8 @@ export async function recoverStaleAutoPauseForZeroStock(
 }
 
 /**
- * Inventory-integration entry point: identical to
- * recoverStaleAutoPauseForZeroStock but the authoritative inventory-source
- * binding is mandatory (fail closed). Recovery is authorized only if, in the
+ * Inventory-integration entry point and the ONLY exported recovery API: the
+ * authoritative inventory-source binding is mandatory (fail closed). Recovery is authorized only if, in the
  * same atomic statement, the connection is the exact active INVENTORY
  * connection, the listing's product SKU equals the bound SKU, the connection's
  * latest import is complete (SUCCESS/NO_CHANGE, non-empty, not older than
@@ -675,5 +674,5 @@ export async function recoverStaleAutoPauseForZeroStockBound(
     || (binding.importRunId != null && (typeof binding.importRunId !== 'string' || !UUID_PATTERN.test(binding.importRunId)))) {
     return null
   }
-  return recoverStaleAutoPauseForZeroStock(database, listingId, snapshot, scope, lease, binding)
+  return recoverStaleAutoPauseCore(database, listingId, snapshot, scope, lease, binding)
 }
