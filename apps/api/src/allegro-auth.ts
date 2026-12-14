@@ -10,6 +10,7 @@ import { executePublicationOperation, mapPublicationResultToPushStatus, withPubl
 import { createPublicationLeaseStore, readPublicationSnapshot, recordPublicationAudit, latestPublicationCommand, persistPublicationObservation, publicationCommandAttemptedAt } from './allegro-publication-store.js'
 import { lookupPublicationTask, publicationCommandDiagnostic, type PublicationTaskLookup } from './allegro-publication-task.js'
 import { getCommerceHubUser } from './access-auth.js'
+import { reconcileCampaignMemberships, ValidationError } from './campaign-reconciliation-recovery.js'
 import { decryptSecret, encryptSecret } from './token-crypto.js'
 import { applyAllegroDesiredStock, resolveAllegroInventoryRows, runStaleZeroStockRecovery, syncAllegroInventoryRows } from './allegro-inventory-sync.js'
 import { assertInventoryExecutionLease, assertInventoryExecutionLeaseOwned, type InventoryExecutionLease } from './inventory-execution-lease.js'
@@ -6381,6 +6382,52 @@ allegroAuth.get(
     })
   },
 )
+
+// Admin-only, explicit-target campaign membership reconciliation (E2.3).
+// Thin adapter: scoping, evidence rules and the atomic write live in
+// campaign-reconciliation-recovery.ts. Dry-run by default; never scheduled.
+allegroAuth.post('/campaign-reconciliation', async (context) => {
+  const user = getCommerceHubUser(context)
+  if (user?.role !== 'ADMIN') return context.json({ message: 'Administrator permission is required.' }, 403)
+  const body = await context.req.json().catch(() => null) as { membershipIds?: unknown; confirm?: unknown } | null
+  if (!body || !Array.isArray(body.membershipIds)) return context.json({ message: 'Provide 1-10 explicit membership IDs' }, 400)
+  if (body.confirm !== undefined && typeof body.confirm !== 'boolean') return context.json({ message: 'confirm must be boolean' }, 400)
+  const confirm = body.confirm === true
+  assertAllegroEnvironmentConfiguration()
+  await restoreAllegroSession()
+  await refreshAllegroSessionIfNeeded()
+  if (!currentSession || currentSession.environment !== getAllegroEnvironment()) return context.json({ message: 'Matching Allegro account required' }, 409)
+  const session = currentSession
+  const apiUrl = process.env.ALLEGRO_API_URL
+  if (!process.env.DATABASE_URL || !apiUrl) return context.json({ message: 'Configuration missing' }, 503)
+  if (confirm) assertAllegroWriteSafety()
+  const database = createDatabase(process.env.DATABASE_URL)
+  try {
+    const results = await reconcileCampaignMemberships({
+      database,
+      fetchPage: async ({ offerId, offset, limit }) => {
+        const response = await allegroFetch(
+          `${apiUrl}/sale/badges?marketplace.id=allegro-hu&offer.id=${encodeURIComponent(offerId)}&offset=${offset}&limit=${limit}`,
+          {
+            method: 'GET', signal: AbortSignal.timeout(10000),
+            headers: { Authorization: `Bearer ${session.accessToken}`, Accept: 'application/vnd.allegro.public.v1+json' },
+          },
+        )
+        return { httpStatus: response.status, bodyText: await response.text() }
+      },
+    }, {
+      membershipIds: body.membershipIds as string[],
+      confirm,
+      accountId: session.platformAccountId,
+      environment: session.environment,
+      actor: user.email,
+    })
+    return context.json({ status: 'ok', confirm, results })
+  } catch (error) {
+    if (error instanceof ValidationError) return context.json({ message: error.message }, 400)
+    throw error
+  }
+})
 
 /*
  * Soft-archive a locally tracked Allegro listing.
