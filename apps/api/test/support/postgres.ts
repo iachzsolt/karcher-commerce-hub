@@ -132,6 +132,8 @@ export type DesiredRow = {
   desired_publication_status: string
   stock_auto_paused: boolean
   stock_locked: boolean
+  desired_stock: number | null
+  auto_stock_sync: boolean
   publication_intent_source: string | null
   publication_intent_id: string | null
   publication_intent_at: Date | null
@@ -140,7 +142,7 @@ export type DesiredRow = {
 
 export async function readDesired(pg: PGlite, listingId: string): Promise<DesiredRow> {
   const { rows } = await pg.query<DesiredRow>(
-    `select desired_publication_status, stock_auto_paused, stock_locked, publication_intent_source,
+    `select desired_publication_status, stock_auto_paused, stock_locked, desired_stock, auto_stock_sync, publication_intent_source,
        publication_intent_id::text as publication_intent_id, publication_intent_at, updated_by
      from listing_desired_states where listing_id = $1`,
     [listingId],

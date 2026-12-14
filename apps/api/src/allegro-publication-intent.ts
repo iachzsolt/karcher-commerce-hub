@@ -20,6 +20,7 @@
 import { randomUUID } from 'node:crypto'
 import { sql } from 'drizzle-orm'
 import type { createDatabase } from '@karcher-commerce-hub/database'
+import { publicationLeaseName, resolvePublicationLease, type PublicationLease } from './allegro-publication-operation.js'
 
 type Database = ReturnType<typeof createDatabase>
 
@@ -111,7 +112,7 @@ export async function beginAutomaticEndIntent(
         desired_publication_status = 'INACTIVE',
         publication_intent_source = 'AUTOMATIC',
         publication_intent_id = gen_random_uuid(),
-        publication_intent_at = now(),
+        publication_intent_at = clock_timestamp(),
         updated_by = 'COMMERCE_HUB_INVENTORY',
         updated_at = now()
       where d.listing_id = ${listingId}::uuid
@@ -159,7 +160,7 @@ export async function beginAutomaticActivateIntent(
         desired_publication_status = 'ACTIVE',
         publication_intent_source = 'AUTOMATIC',
         publication_intent_id = gen_random_uuid(),
-        publication_intent_at = now(),
+        publication_intent_at = clock_timestamp(),
         updated_by = 'COMMERCE_HUB_INVENTORY',
         updated_at = now()
       where d.listing_id = ${listingId}::uuid
@@ -306,4 +307,280 @@ export async function revertAutomaticEndIntent(
       ), 'SUCCESS') in ('SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND')
     returning d.listing_id::text as listing_id`)
   return result.rows.length === 1
+}
+
+/**
+ * Snapshot of desired and remote state for zero-stock recovery CAS.
+ * Provided by the caller (inventory sync) to ensure the CAS fails if
+ * state has changed since the caller's read.
+ */
+export type ZeroStockRecoverySnapshot = {
+  desiredStock: number
+  desiredPublicationStatus: string
+  stockAutoPaused: boolean
+  stockLocked: boolean
+  autoStockSync: boolean
+  publicationIntentSource: string | null
+  publicationIntentId: string | null
+  version: string
+  offerId: string
+  /** Exact `last_synced_at::text` as read from the database (keeps microseconds). */
+  lastSyncedAt: string
+  remotePublicationStatus: string
+  remoteStockAvailable: number | null
+}
+
+/**
+ * Result of a successful zero-stock recovery including pinned evidence IDs.
+ */
+export type ZeroStockRecoveryResult = {
+  newIntentId: string
+  evidenceEventId: string
+  attemptedEventId: string
+  commandId: string
+}
+
+/**
+ * Recover a stale zero-stock auto-pause by transitioning to a new END intent.
+ *
+ * This handles the case where target stock reached 0 but the listing remained
+ * ACTIVE with stock_auto_paused=true because beginAutomaticEndIntent requires
+ * stock_auto_paused=false. The recovery clears the stale flag and creates a
+ * fresh AUTOMATIC END intent in one atomic operation, but ONLY when:
+ * - Current ownership is CONFIRMED_AUTOMATIC (AUTOMATIC intent, non-null)
+ * - Authoritative ACTIVATE evidence exists (matching ATTEMPTED+SUCCESS with
+ *   ALLEGRO_TASK_SUCCESS for the CURRENT intent, offer, account, after the
+ *   row's own publication_intent_at)
+ * - Fresh remote observation shows ACTIVE with exact last_synced_at match
+ *   AND last_synced_at is within the last 15 minutes (not stale, not future)
+ * - Latest publication AND stock operations are terminal AND pinned to the
+ *   evidence IDs (no unresolved conflicting commands)
+ * - No campaign conflicts using the production campaignBlocked predicate
+ * - No enabled price schedules covering now
+ * - Not archived, not verified missing, no duplicates, correct account/env
+ * - The caller's publication lease is still held and unexpired (see below)
+ *
+ * The atomic CAS pins the full desired-state version, remote observation
+ * identity (exact last_synced_at with freshness), and journal evidence IDs.
+ * Returns the new END intent ID and pinned evidence IDs, or null.
+ *
+ * Lease contract: this function is the atomic primitive only and does NOT
+ * acquire the lease. The caller MUST hold it via withPublicationLease and pass
+ * the opaque PublicationLease handle (the callback's second argument). The
+ * handle is resolved against a module-private registry, never trusted by its
+ * visible fields: an unregistered, released or mismatched handle (different
+ * account, listing or offer than the arguments) throws PUBLICATION_LEASE_INVALID
+ * before any SQL runs. Ownership itself is enforced INSIDE the single atomic
+ * statement: it locks the scheduler_leases row (owner-qualified, FOR UPDATE)
+ * and requires an unexpired lease at write time. A lease that was released,
+ * expired or taken over since acquisition yields null and writes nothing; the
+ * row lock also blocks a competing acquire/renew/release until commit.
+ * This allows the inventory integration (E2.2.A.2) to hold the same lease
+ * across fresh observation, atomic recovery, and END dispatch without gaps.
+ */
+export async function recoverStaleAutoPauseForZeroStock(
+  database: Database,
+  listingId: string,
+  snapshot: ZeroStockRecoverySnapshot,
+  scope: OwnershipScope,
+  lease: PublicationLease,
+): Promise<ZeroStockRecoveryResult | null> {
+  const snap = snapshot
+
+  // 0. Resolve the opaque handle (no SQL yet). Authoritative data only.
+  const held = resolvePublicationLease(lease)
+  if (!held
+    || held.target.accountId !== scope.accountId
+    || held.target.listingId !== listingId
+    || held.target.offerId !== snap.offerId
+    || held.name !== publicationLeaseName(held.target)) {
+    throw new Error('PUBLICATION_LEASE_INVALID')
+  }
+
+  // 1. Pre-flight guards (fast fail, no SQL)
+  if (snap.desiredStock !== 0) return null
+  if (snap.desiredPublicationStatus !== 'ACTIVE') return null
+  if (!snap.stockAutoPaused) return null
+  if (snap.stockLocked) return null
+  if (!snap.autoStockSync) return null
+  if (snap.publicationIntentSource !== 'AUTOMATIC') return null
+  if (!snap.publicationIntentId) return null
+  if (!snap.offerId) return null
+  if (!snap.lastSyncedAt) return null
+  if (snap.remotePublicationStatus !== 'ACTIVE') return null
+  if (snap.remoteStockAvailable === null || snap.remoteStockAvailable <= 0) return null
+
+  // 2. Atomic recovery with full CAS and in-statement lease ownership.
+  const result = await database.execute(sql`
+    with lease as (
+      -- Owner-qualified row lock. The row is emitted only after the lock is
+      -- acquired, so the clock_timestamp() check in the UPDATE's WHERE is
+      -- evaluated post-lock: a lease that expired while waiting for the lock
+      -- cannot authorize the write. Expiry is deliberately NOT checked here
+      -- or against a pre-lock timestamp.
+      select sl.locked_until from scheduler_leases sl
+      where sl.name = ${held.name} and sl.owner_id = ${held.owner}::uuid
+      for update
+    ),
+    ts as materialized (select clock_timestamp() as t),
+    evidence as (
+      -- Single authoritative evidence selection: latest SUCCESS with ALLEGRO_TASK_SUCCESS
+      -- for ACTIVATE for the current intent, pinned by event IDs, after the row's own
+      -- publication_intent_at. ATTEMPTED is the latest ATTEMPTED for the same command
+      -- before that SUCCESS, and also after publication_intent_at (same lifecycle).
+      select
+        ok.id as success_event_id,
+        ok.metadata_json::jsonb ->> 'commandId' as command_id,
+        ok.metadata_json::jsonb ->> 'offerId' as offer_id,
+        ok.metadata_json::jsonb ->> 'accountId' as account_id,
+        ok.metadata_json::jsonb ->> 'intentId' as evidence_intent_id,
+        att.id as attempted_event_id,
+        att.intent_id as attempted_intent_id
+      from allegro_change_events ok
+      join listing_desired_states d on d.listing_id = ok.listing_id
+      join lateral (
+        select att.id, att.metadata_json::jsonb ->> 'intentId' as intent_id
+        from allegro_change_events att
+        where att.listing_id = ok.listing_id
+          and att.event_type = 'PUBLICATION_OPERATION'
+          and att.old_value = 'ACTIVATE'
+          and att.new_value = 'ATTEMPTED'
+          and att.metadata_json::jsonb ->> 'commandId' = ok.metadata_json::jsonb ->> 'commandId'
+          and att.metadata_json::jsonb ->> 'intentId' = ok.metadata_json::jsonb ->> 'intentId'
+          and att.metadata_json::jsonb ->> 'offerId' = ok.metadata_json::jsonb ->> 'offerId'
+          and att.metadata_json::jsonb ->> 'accountId' = ok.metadata_json::jsonb ->> 'accountId'
+          and att.occurred_at <= ok.occurred_at
+          and att.occurred_at >= d.publication_intent_at
+        order by att.occurred_at desc, att.id desc
+        limit 1
+      ) att on true
+      where ok.listing_id = ${listingId}::uuid
+        and ok.event_type = 'PUBLICATION_OPERATION'
+        and ok.old_value = 'ACTIVATE'
+        and ok.new_value = 'SUCCESS'
+        and ok.metadata_json::jsonb ->> 'commandId' is not null
+        and ok.metadata_json::jsonb ->> 'commandEvidence' = 'ALLEGRO_TASK_SUCCESS'
+        and ok.metadata_json::jsonb ->> 'intentId' = ${snap.publicationIntentId}::text
+        and ok.metadata_json::jsonb ->> 'offerId' = ${snap.offerId}
+        and ok.metadata_json::jsonb ->> 'accountId' = ${scope.accountId}
+        and ok.occurred_at >= d.publication_intent_at
+      order by ok.occurred_at desc, ok.id desc
+      limit 1
+    ),
+    latest_pub as (
+      -- Latest publication operation event (pinned to evidence SUCCESS)
+      select e.id
+      from allegro_change_events e
+      where e.listing_id = ${listingId}::uuid
+        and e.event_type = 'PUBLICATION_OPERATION'
+      order by e.occurred_at desc, e.id desc
+      limit 1
+    ),
+    latest_stock as (
+      -- Latest stock operation event
+      select e.new_value
+      from allegro_change_events e
+      where e.listing_id = ${listingId}::uuid
+        and e.event_type = 'STOCK_OPERATION'
+        and e.source = 'INVENTORY_AUTOMATION'
+      order by e.occurred_at desc, e.id desc
+      limit 1
+    ),
+    recovered as (
+      update listing_desired_states d set
+        stock_auto_paused = false,
+        desired_publication_status = 'INACTIVE',
+        publication_intent_source = 'AUTOMATIC',
+        publication_intent_id = gen_random_uuid(),
+        publication_intent_at = (select t from ts),
+        updated_by = 'COMMERCE_HUB_INVENTORY',
+        updated_at = (select t from ts)
+      from platform_listings pl
+      join platform_accounts pa on pa.id = pl.account_id
+      where d.listing_id = ${listingId}::uuid
+        and pl.id = d.listing_id
+        and pl.account_id = ${scope.accountId}::uuid
+        and pl.marketplace = 'allegro-hu'
+        and pa.environment = ${scope.environment}
+        and pl.archived_at is null
+        and pl.verified_missing_at is null
+        and pl.external_listing_id = ${snap.offerId}
+        and to_jsonb(d) = ${snap.version}::jsonb
+        and d.stock_auto_paused = true
+        and d.stock_locked = false
+        and d.auto_stock_sync = true
+        and d.desired_stock = 0
+        and d.desired_publication_status = 'ACTIVE'
+        and d.publication_intent_source = 'AUTOMATIC'
+        and d.publication_intent_id = ${snap.publicationIntentId}::uuid
+        and exists (
+          select 1 from listing_remote_states r
+          where r.listing_id = d.listing_id
+            and r.publication_status = 'ACTIVE'
+            and r.stock_available > 0
+            and r.last_synced_at = ${snap.lastSyncedAt}::timestamptz
+            and r.last_synced_at >= (select t from ts) - interval '15 minutes'
+            and r.last_synced_at <= (select t from ts)
+        )
+        and exists (select 1 from evidence)
+        and (select id from latest_pub) = (select success_event_id from evidence)
+        and coalesce((select new_value from latest_stock), 'SUCCESS') in ('SUCCESS', 'FAILED', 'CANCELLED_BEFORE_SEND')
+        and not exists (
+          select 1 from listing_campaigns lc
+          where lc.listing_id = d.listing_id
+            and coalesce(lc.campaign_status, '') not in ('FINISHED', 'DECLINED')
+            and coalesce(lc.application_status, '') <> 'DECLINED'
+            and not (lc.external_application_id is null
+                 and coalesce(lc.application_status, '') in ('PREPARED', 'SCHEDULED')
+                 and coalesce(lc.campaign_status, '') = 'PREPARED')
+        )
+        and not exists (
+          select 1 from listing_price_schedules lps
+          where lps.listing_id = d.listing_id
+            and lps.enabled = true
+            and lps.valid_from <= (select t from ts)
+            and (lps.valid_to is null or lps.valid_to >= (select t from ts))
+        )
+        and (select count(*) from platform_listings siblings
+             where siblings.product_id = pl.product_id
+               and siblings.account_id = pl.account_id
+               and siblings.marketplace = pl.marketplace) = 1
+        -- Lease ownership, evaluated post-lock (see the lease CTE).
+        and exists (select 1 from lease where lease.locked_until > clock_timestamp())
+      returning d.listing_id, d.publication_intent_id::text as intent_id
+    ),
+    audit as (
+      insert into allegro_change_events (listing_id, event_type, source, old_value, new_value, metadata_json, occurred_at)
+      select listing_id, 'OWNERSHIP', 'INVENTORY_AUTOMATION', 'true', 'false',
+        json_build_object(
+          'reason', 'STALE_AUTO_PAUSE_RECOVERED_FOR_ZERO_STOCK',
+          'intentId', intent_id,
+          'evidenceIntentId', ${snap.publicationIntentId}::text,
+          'evidenceEventId', (select success_event_id from evidence),
+          'attemptedEventId', (select attempted_event_id from evidence),
+          'attemptedIntentId', (select attempted_intent_id from evidence),
+          'commandId', (select command_id from evidence),
+          'offerId', (select offer_id from evidence),
+          'accountId', (select account_id from evidence)
+        )::text, (select t from ts)
+      from recovered
+      returning id
+    )
+    select listing_id, intent_id, (select success_event_id from evidence) as evidence_event_id,
+           (select attempted_event_id from evidence) as attempted_event_id,
+           (select command_id from evidence) as command_id
+    from recovered`)
+
+  const row = result.rows[0] as
+    | { listing_id: string; intent_id: string; evidence_event_id: string; attempted_event_id: string; command_id: string }
+    | undefined
+
+  if (!row) return null
+
+  return {
+    newIntentId: row.intent_id,
+    evidenceEventId: row.evidence_event_id,
+    attemptedEventId: row.attempted_event_id,
+    commandId: row.command_id,
+  }
 }

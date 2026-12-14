@@ -78,18 +78,44 @@ export function publicationLeaseName(target: PublicationTarget) {
   return `allegro-publication:${target.accountId}:${target.listingId}:${target.offerId}`
 }
 
+/**
+ * Opaque, frozen handle for a held publication lease. The authoritative data
+ * (name, owner, target, released flag) lives in a module-private WeakMap; any
+ * field visible on the handle is informational and must never be trusted.
+ * Resolve it only through resolvePublicationLease.
+ */
+export type PublicationLease = Readonly<{ readonly __publicationLease: true }>
+type PublicationLeaseState = { name: string; owner: string; target: Readonly<PublicationTarget>; released: boolean }
+const publicationLeaseStates = new WeakMap<object, PublicationLeaseState>()
+
+/** Authoritative lease data for a live handle; null for unknown objects or released leases. */
+export function resolvePublicationLease(handle: unknown):
+  Readonly<{ name: string; owner: string; target: Readonly<PublicationTarget> }> | null {
+  if (typeof handle !== 'object' || handle === null) return null
+  const state = publicationLeaseStates.get(handle)
+  if (!state || state.released) return null
+  return Object.freeze({ name: state.name, owner: state.owner, target: state.target })
+}
+
 export async function withPublicationLease<T>(store: PublicationLeaseStore, target: PublicationTarget,
-  action: (assertOwned: () => Promise<void>) => Promise<T>): Promise<T | null> {
+  action: (assertOwned: () => Promise<void>, lease: PublicationLease) => Promise<T>): Promise<T | null> {
   const name = publicationLeaseName(target)
   const owner = randomUUID()
   if (!await store.acquire(name, owner)) return null
+  const state: PublicationLeaseState = {
+    name, owner, released: false,
+    target: Object.freeze({ accountId: target.accountId, listingId: target.listingId, offerId: target.offerId }),
+  }
+  const lease: PublicationLease = Object.freeze({ __publicationLease: true as const })
+  publicationLeaseStates.set(lease, state)
   try {
     return await action(async () => {
       // Renew only a still-live lease owned by this operation. Every bounded
       // external call is preceded by this assertion; an expired holder stops.
       if (!await store.renew(name, owner)) throw new Error('PUBLICATION_LEASE_LOST')
-    })
+    }, lease)
   } finally {
+    state.released = true
     // Owner-qualified release cannot delete a successor's recovered lease.
     // If DB release fails, expiry is the recovery mechanism.
     await store.release(name, owner).catch(() => {
