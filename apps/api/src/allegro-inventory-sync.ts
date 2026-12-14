@@ -4,6 +4,7 @@
   eq,
   inArray,
   isNull,
+  sql,
 } from 'drizzle-orm'
 
 import {
@@ -39,9 +40,20 @@ import {
   beginAutomaticEndIntent,
   classifyPublicationOwnership,
   confirmAutomaticEndOwnership,
+  recoverStaleAutoPauseForZeroStockBound,
   revertAutomaticEndIntent,
   type OwnershipScope,
+  type ZeroStockRecoveryResult,
+  type ZeroStockRecoverySnapshot,
 } from './allegro-publication-intent.js'
+import {
+  mapPublicationResultToPushStatus,
+  withPublicationLease,
+  type PublicationLease,
+  type PublicationLeaseStore,
+  type PublicationResult,
+  type PublicationTarget,
+} from './allegro-publication-operation.js'
 
 type Database =
   ReturnType<typeof createDatabase>
@@ -688,6 +700,7 @@ export type AllegroInventoryActionResult = {
   details: {
     status?: string
     message?: string
+    reason?: string
     retryAfterMs?: number
     commandId?: string
     /** Present on `/push-stock`: false means no remote PUT left the process. */
@@ -695,8 +708,185 @@ export type AllegroInventoryActionResult = {
   } | null
 }
 
+export type StaleZeroStockRecoveryInput = {
+  listingId: string
+  offerId: string
+  sku: string
+  /** Fresh database read (see readZeroStockRecoverySnapshot). */
+  snapshot: ZeroStockRecoverySnapshot
+  scope: OwnershipScope
+}
+
+/**
+ * Outcome of one stale zero-stock recovery attempt. The adapter never throws:
+ * every failure is classified by whether an external mutation may have been
+ * attempted (DISPATCH_UNKNOWN) or definitely was not (everything else).
+ */
+export type StaleZeroStockRecoveryOutcome =
+  | { kind: 'NOT_RECOVERED' }
+  | { kind: 'BUSY' }
+  /** No Allegro call can have happened. `recoveredIntentId` is set when the local recovery committed (row is PENDING_AUTOMATIC). */
+  | { kind: 'PRE_DISPATCH_FAILURE'; code: string; recoveredIntentId: string | null }
+  | { kind: 'DISPATCHED'; result: PublicationResult; intentId: string }
+  /** The END dispatch may have started but no result is known. */
+  | { kind: 'DISPATCH_UNKNOWN'; code: string; intentId: string }
+
+export type StaleZeroStockRecoveryDeps = {
+  database: Database
+  leases: PublicationLeaseStore
+  scope: OwnershipScope
+  /** The exact inventory connection of this run. */
+  connectionId: string
+  /** Import run of this run when known (inventory_import_runs.parent_run_id). */
+  importRunId?: string | null
+  /**
+   * The run's id as supplied by the caller. Absent (undefined/null) for
+   * scheduled/legacy callers: then `importRunId` is used as given. When
+   * supplied it MUST resolve to an import run of this connection, otherwise
+   * recovery does not run (fail closed).
+   */
+  runId?: string | null
+  /** Lookup of the import run of `runId`; defaults to findInventoryImportRunIdForRun. */
+  findImportRunId?: typeof findInventoryImportRunIdForRun
+  assertExecutionOwned: () => Promise<void>
+  /** Cheap synchronous safety assertions that must hold before any local write. */
+  preflight?: () => void | Promise<void>
+  /** Runs the END publication operation under the already held lease. */
+  execute: (target: PublicationTarget, lease: PublicationLease) => Promise<PublicationResult>
+}
+
+const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{2,63}$/
+
+function errorCode(error: unknown, fallback: string) {
+  const message = error instanceof Error ? error.message : ''
+  return SAFE_ERROR_CODE.test(message) ? message : fallback
+}
+
+/** Lease problems the executor reports without having written ATTEMPTED (no command exists). */
+function isPreDispatchLeaseSkip(result: PublicationResult) {
+  return result.outcome === 'SKIPPED_SAFETY' && !result.commandId &&
+    (result.reason === 'PUBLICATION_LEASE_INVALID' || result.reason === 'PUBLICATION_LEASE_LOST')
+}
+
+/** Whether an ATTEMPTED journal entry exists for this intent (a send may then have started). */
+async function endAttemptedForIntent(database: Database, listingId: string, intentId: string) {
+  const result = await database.execute(sql`
+    select 1 from allegro_change_events e
+    where e.listing_id = ${listingId}::uuid
+      and e.event_type = 'PUBLICATION_OPERATION'
+      and e.new_value = 'ATTEMPTED'
+      and e.metadata_json::jsonb ->> 'intentId' = ${intentId}::text
+    limit 1`)
+  return result.rows.length > 0
+}
+
+/**
+ * Stale zero-stock recovery orchestration: one publication lease is held
+ * across the atomic recovery and the END dispatch (no gap in which another
+ * writer could take over). Dependency-injected, so it needs no auth module.
+ */
+export async function runStaleZeroStockRecovery(
+  deps: StaleZeroStockRecoveryDeps,
+  input: StaleZeroStockRecoveryInput,
+): Promise<StaleZeroStockRecoveryOutcome> {
+  const state: { recovered: ZeroStockRecoveryResult | null } = { recovered: null }
+  try {
+    await deps.preflight?.()
+    let importRunId = deps.importRunId ?? null
+    if (deps.runId !== undefined && deps.runId !== null) {
+      importRunId = await (deps.findImportRunId ?? findInventoryImportRunIdForRun)(deps.database, deps.connectionId, deps.runId)
+        .catch(() => null)
+      if (!importRunId) return { kind: 'PRE_DISPATCH_FAILURE', code: 'IMPORT_RUN_UNRESOLVED', recoveredIntentId: null }
+    }
+    await deps.assertExecutionOwned()
+    const target: PublicationTarget = { accountId: deps.scope.accountId, listingId: input.listingId, offerId: input.offerId }
+    const run = await withPublicationLease<StaleZeroStockRecoveryOutcome>(deps.leases, target, async (_assertOwned, lease) => {
+      const recovered = await recoverStaleAutoPauseForZeroStockBound(
+        deps.database, input.listingId, input.snapshot, deps.scope, lease,
+        { connectionId: deps.connectionId, sku: input.sku, importRunId })
+      if (!recovered) return { kind: 'NOT_RECOVERED' }
+      state.recovered = recovered
+      await deps.assertExecutionOwned()
+      const result = await deps.execute(target, lease)
+      return { kind: 'DISPATCHED', result, intentId: recovered.newIntentId }
+    })
+    if (run === null) return { kind: 'BUSY' }
+    if (run.kind === 'DISPATCHED' && isPreDispatchLeaseSkip(run.result)) {
+      return { kind: 'PRE_DISPATCH_FAILURE', code: run.result.reason ?? 'PUBLICATION_LEASE_LOST', recoveredIntentId: run.intentId }
+    }
+    return run
+  } catch (error) {
+    const recovered = state.recovered
+    if (!recovered) {
+      return { kind: 'PRE_DISPATCH_FAILURE', code: errorCode(error, 'STALE_AUTO_PAUSE_RECOVERY_ERROR'), recoveredIntentId: null }
+    }
+    // Recovery committed. ATTEMPTED is journalled before any send, so its absence
+    // proves no send happened; if that cannot be read, assume one may have.
+    const attempted = await endAttemptedForIntent(deps.database, input.listingId, recovered.newIntentId).catch(() => true)
+    return attempted
+      ? { kind: 'DISPATCH_UNKNOWN', code: errorCode(error, 'STALE_AUTO_PAUSE_DISPATCH_ERROR'), intentId: recovered.newIntentId }
+      : { kind: 'PRE_DISPATCH_FAILURE', code: errorCode(error, 'STALE_AUTO_PAUSE_RECOVERY_ERROR'), recoveredIntentId: recovered.newIntentId }
+  }
+}
+
+/** Import run of an inventory run (inventory_import_runs.parent_run_id = data_connection_runs.id), if any. */
+export async function findInventoryImportRunIdForRun(
+  database: Database,
+  connectionId: string,
+  runId: string | null | undefined,
+): Promise<string | null> {
+  if (!runId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId)) return null
+  const result = await database.execute(sql`
+    select r.id::text as id from inventory_import_runs r
+    where r.connection_id = ${connectionId}::uuid and r.parent_run_id = ${runId}::uuid
+    order by r.started_at desc, r.created_at desc, r.id desc
+    limit 1`)
+  const id = (result.rows[0] as { id?: unknown } | undefined)?.id
+  return typeof id === 'string' ? id : null
+}
+
+/** Fresh read of the exact state the recovery CAS pins (version = full desired-state row). */
+export async function readZeroStockRecoverySnapshot(
+  database: Database,
+  listingId: string,
+): Promise<ZeroStockRecoverySnapshot | null> {
+  const result = await database.execute(sql`
+    select to_jsonb(d)::text as version, d.desired_stock, d.desired_publication_status, d.stock_auto_paused,
+      d.stock_locked, d.auto_stock_sync, d.publication_intent_source, d.publication_intent_id::text as publication_intent_id,
+      pl.external_listing_id as offer_id, r.last_synced_at::text as last_synced_at,
+      r.publication_status as remote_publication_status, r.stock_available as remote_stock_available
+    from listing_desired_states d
+    join platform_listings pl on pl.id = d.listing_id
+    left join listing_remote_states r on r.listing_id = d.listing_id
+    where d.listing_id = ${listingId}::uuid`)
+  const row = result.rows[0] as Record<string, unknown> | undefined
+  if (!row || typeof row.offer_id !== 'string' || typeof row.last_synced_at !== 'string'
+    || typeof row.remote_publication_status !== 'string') return null
+  return {
+    desiredStock: Number(row.desired_stock ?? 0),
+    desiredPublicationStatus: String(row.desired_publication_status),
+    stockAutoPaused: row.stock_auto_paused === true,
+    stockLocked: row.stock_locked === true,
+    autoStockSync: row.auto_stock_sync === true,
+    publicationIntentSource: typeof row.publication_intent_source === 'string' ? row.publication_intent_source : null,
+    publicationIntentId: typeof row.publication_intent_id === 'string' ? row.publication_intent_id : null,
+    version: String(row.version),
+    offerId: row.offer_id,
+    lastSyncedAt: row.last_synced_at,
+    remotePublicationStatus: row.remote_publication_status,
+    remoteStockAvailable: row.remote_stock_available === null || row.remote_stock_available === undefined
+      ? null : Number(row.remote_stock_available),
+  }
+}
+
 export type AllegroInventoryAdapter = {
   reconcileOwnership?: (listingId: string) => Promise<{ cleared: boolean }>
+  /**
+   * Optional. Recovers a stale zero-stock auto-pause (ACTIVE listing flagged
+   * stock_auto_paused whose target stock is 0) and dispatches the END under
+   * one publication lease. Absent: such rows keep the existing behavior.
+   */
+  recoverStaleZeroStock?: (input: StaleZeroStockRecoveryInput) => Promise<StaleZeroStockRecoveryOutcome>
   pushStock:
     (
       listingId: string,
@@ -1585,17 +1775,142 @@ export async function syncAllegroInventoryRows(
         continue
       }
 
-      if (!(await reserveMutation())) break rowLoop
+      /*
+       * Stale zero-stock auto-pause: the flag is still set although the
+       * target is 0 and the offer is still ACTIVE (beginAutomaticEndIntent
+       * refuses it, so the row would otherwise be skipped forever while the
+       * offer stays live). Only this exact CONFIRMED_AUTOMATIC state, a
+       * session scope and an adapter that supports it take this path.
+       */
+      let staleEnd: { intentId: string; push: AllegroInventoryActionResult } | null = null
+
+      if (
+        adapter.recoverStaleZeroStock &&
+        ownershipScope &&
+        ownership === 'CONFIRMED_AUTOMATIC' &&
+        row.stockAutoPaused &&
+        row.desiredPublicationStatus === 'ACTIVE' &&
+        row.publicationStatus === 'ACTIVE' &&
+        row.publicationIntentSource === 'AUTOMATIC' &&
+        row.publicationIntentId &&
+        row.offerId
+      ) {
+        // One slot for the whole recovery + END; refunded only on proof that nothing was dispatched.
+        if (!(await reserveMutation())) break rowLoop
+
+        const refundUnused = () => settleMutation({ ok: false, status: 0, details: { mutationDispatched: false } })
+        const skipStale = (status: string, reason: string, details?: Record<string, unknown>) => {
+          refundUnused()
+          skipped += 1
+          results.push({
+            sku: row.sku,
+            listingId: row.listingId,
+            offerId: row.offerId,
+            action: 'SKIP',
+            status,
+            reason,
+            ...(details ? { details } : {}),
+          })
+        }
+
+        // Nothing before the adapter call can have mutated Allegro: a failure here is a plain skip.
+        let snapshot: ZeroStockRecoverySnapshot | null
+        try {
+          snapshot = await readZeroStockRecoverySnapshot(database, row.listingId)
+        } catch (error) {
+          skipStale('STALE_AUTO_PAUSE_RECOVERY_FAILED', errorCode(error, 'STALE_AUTO_PAUSE_SNAPSHOT_READ_FAILED'), {
+            recoveredIntentId: null,
+            ownership: 'CONFIRMED_AUTOMATIC',
+            mutationDispatched: false,
+          })
+          continue
+        }
+
+        let outcome: StaleZeroStockRecoveryOutcome
+        try {
+          outcome = snapshot && snapshot.offerId === row.offerId
+            ? await adapter.recoverStaleZeroStock({
+                listingId: row.listingId,
+                offerId: row.offerId,
+                sku: row.sku,
+                snapshot,
+                scope: ownershipScope,
+              })
+            : { kind: 'NOT_RECOVERED' }
+        } catch (error) {
+          // The adapter contract is "never throws"; if it does, an attempt may have happened.
+          outcome = { kind: 'DISPATCH_UNKNOWN', code: errorCode(error, 'STALE_AUTO_PAUSE_ADAPTER_ERROR'), intentId: row.publicationIntentId }
+          console.error('Allegro stale zero-stock recovery adapter failed', { listingId: row.listingId, code: (outcome as { code: string }).code })
+        }
+
+        if (outcome.kind === 'NOT_RECOVERED') {
+          skipStale('STALE_AUTO_PAUSE_NOT_RECOVERABLE', 'RECOVERY_GUARDS_NOT_SATISFIED')
+          continue
+        }
+
+        if (outcome.kind === 'BUSY') {
+          skipStale('PUBLICATION_OPERATION_BUSY', 'PUBLICATION_OPERATION_BUSY')
+          continue
+        }
+
+        if (outcome.kind === 'PRE_DISPATCH_FAILURE') {
+          skipStale('STALE_AUTO_PAUSE_RECOVERY_FAILED', outcome.code, {
+            recoveredIntentId: outcome.recoveredIntentId,
+            // A committed recovery leaves a PENDING_AUTOMATIC END intent that the next run settles.
+            ownership: outcome.recoveredIntentId ? 'PENDING_AUTOMATIC' : 'CONFIRMED_AUTOMATIC',
+            mutationDispatched: false,
+          })
+          continue
+        }
+
+        // Recovery committed: the local row is now a pending AUTOMATIC END.
+        row.stockAutoPaused = false
+        row.desiredPublicationStatus = 'INACTIVE'
+        row.publicationIntentSource = 'AUTOMATIC'
+
+        if (outcome.kind === 'DISPATCH_UNKNOWN') {
+          staleEnd = {
+            intentId: outcome.intentId,
+            push: {
+              ok: false,
+              status: 202,
+              details: {
+                status: 'pending',
+                message: 'Stale auto-pause END result unknown; the stored command will be reconciled without resubmission',
+                reason: outcome.code,
+              },
+            },
+          }
+        } else {
+          const mapped = mapPublicationResultToPushStatus(outcome.result, {
+            listingId: row.listingId,
+            offerId: row.offerId,
+            desiredPublication: 'INACTIVE',
+          })
+          staleEnd = {
+            intentId: outcome.intentId,
+            push: {
+              ok: mapped.httpStatus >= 200 && mapped.httpStatus < 300,
+              status: mapped.httpStatus,
+              details: mapped.body,
+            },
+          }
+        }
+      }
+
+      if (!staleEnd && !(await reserveMutation())) break rowLoop
 
       /*
        * Durable AUTOMATIC END intent before any command (CAS on the state
        * this decision was based on). A pending automatic END keeps its
        * intent id, so evidence of an earlier command stays bound to it.
        */
-      const endIntentId = await beginAutomaticEndIntent(database, row.listingId, {
-        desiredPublicationStatus: row.desiredPublicationStatus,
-        publicationIntentId: row.publicationIntentId ?? null,
-      })
+      const endIntentId = staleEnd
+        ? staleEnd.intentId
+        : await beginAutomaticEndIntent(database, row.listingId, {
+            desiredPublicationStatus: row.desiredPublicationStatus,
+            publicationIntentId: row.publicationIntentId ?? null,
+          })
 
       if (!endIntentId) {
         skipped += 1
@@ -1624,10 +1939,11 @@ export async function syncAllegroInventoryRows(
       })
       const pushStatusStartedAt = Date.now()
 
-      const push =
-        await adapter.pushStatus(
-          row.listingId,
-        )
+      const push = staleEnd
+        ? staleEnd.push
+        : await adapter.pushStatus(
+            row.listingId,
+          )
 
       console.info('Allegro inventory row action completed', {
         batchIndex: options?.batchIndex,

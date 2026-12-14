@@ -331,6 +331,33 @@ export type ZeroStockRecoverySnapshot = {
 }
 
 /**
+ * Authoritative inventory-source binding for zero-stock recovery.
+ *
+ * Contract relied on (apps/api/src/data-connections.ts, migration 0027):
+ * apply_inventory_snapshot replaces inventory_source_items and marks the
+ * import run SUCCESS in ONE transaction and deletes SKUs absent from the
+ * snapshot; an unchanged source is finalized as NO_CHANGE. So the LATEST
+ * inventory_import_runs row of a connection (by started_at, created_at, id)
+ * being SUCCESS/NO_CHANGE proves the stored source items are a complete,
+ * committed snapshot, and a SKU without an item is absent from that snapshot
+ * (the intentional missing-SKU-means-zero contract). A newer RUNNING or
+ * FAILED import makes the binding fail closed.
+ */
+export type ZeroStockInventoryBinding = {
+  /** The exact INVENTORY data connection of this inventory run. */
+  connectionId: string
+  /** The listing's product SKU, matched exactly like resolveAllegroInventoryRows. */
+  sku: string
+  /** When known: the import run of this run; it must then also be the latest one. */
+  importRunId?: string | null
+}
+
+/** Maximum age of the completed import that may authorize a zero-stock recovery. */
+export const ZERO_STOCK_IMPORT_MAX_AGE_MS = 60 * 60 * 1000
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
  * Result of a successful zero-stock recovery including pinned evidence IDs.
  */
 export type ZeroStockRecoveryResult = {
@@ -384,6 +411,7 @@ export async function recoverStaleAutoPauseForZeroStock(
   snapshot: ZeroStockRecoverySnapshot,
   scope: OwnershipScope,
   lease: PublicationLease,
+  binding?: ZeroStockInventoryBinding,
 ): Promise<ZeroStockRecoveryResult | null> {
   const snap = snapshot
 
@@ -409,6 +437,41 @@ export async function recoverStaleAutoPauseForZeroStock(
   if (!snap.lastSyncedAt) return null
   if (snap.remotePublicationStatus !== 'ACTIVE') return null
   if (snap.remoteStockAvailable === null || snap.remoteStockAvailable <= 0) return null
+
+  // Inventory-source binding (see recoverStaleAutoPauseForZeroStockBound).
+  // Evaluated inside the same statement as the write, against the same snapshot.
+  const bindingPredicate = binding ? sql`
+        and exists (
+          select 1 from data_connections dc
+          where dc.id = ${binding.connectionId}::uuid
+            and dc.purpose = 'INVENTORY'
+            and dc.is_active = true
+        )
+        and exists (
+          select 1 from products pr
+          where pr.id = pl.product_id and pr.sku = ${binding.sku}
+        )
+        and exists (
+          select 1 from (
+            select r.id, r.status, r.rows_imported, r.finished_at
+            from inventory_import_runs r
+            where r.connection_id = ${binding.connectionId}::uuid
+            order by r.started_at desc, r.created_at desc, r.id desc
+            limit 1
+          ) latest_import
+          where latest_import.status in ('SUCCESS', 'NO_CHANGE')
+            and latest_import.rows_imported > 0
+            and latest_import.finished_at is not null
+            and latest_import.finished_at <= (select t from ts)
+            and latest_import.finished_at >= (select t from ts) - (${Math.floor(ZERO_STOCK_IMPORT_MAX_AGE_MS / 1000)}::int * interval '1 second')
+            and (${binding.importRunId ?? null}::uuid is null or latest_import.id = ${binding.importRunId ?? null}::uuid)
+        )
+        and not exists (
+          select 1 from inventory_source_items isi
+          where isi.connection_id = ${binding.connectionId}::uuid
+            and isi.sku = ${binding.sku}
+            and isi.stock > 0
+        )` : sql``
 
   // 2. Atomic recovery with full CAS and in-statement lease ownership.
   const result = await database.execute(sql`
@@ -545,6 +608,7 @@ export async function recoverStaleAutoPauseForZeroStock(
              where siblings.product_id = pl.product_id
                and siblings.account_id = pl.account_id
                and siblings.marketplace = pl.marketplace) = 1
+        ${bindingPredicate}
         -- Lease ownership, evaluated post-lock (see the lease CTE).
         and exists (select 1 from lease where lease.locked_until > clock_timestamp())
       returning d.listing_id, d.publication_intent_id::text as intent_id
@@ -561,7 +625,9 @@ export async function recoverStaleAutoPauseForZeroStock(
           'attemptedIntentId', (select attempted_intent_id from evidence),
           'commandId', (select command_id from evidence),
           'offerId', (select offer_id from evidence),
-          'accountId', (select account_id from evidence)
+          'accountId', (select account_id from evidence),
+          'inventoryConnectionId', ${binding?.connectionId ?? null}::text,
+          'inventoryImportRunId', ${binding?.importRunId ?? null}::text
         )::text, (select t from ts)
       from recovered
       returning id
@@ -583,4 +649,31 @@ export async function recoverStaleAutoPauseForZeroStock(
     attemptedEventId: row.attempted_event_id,
     commandId: row.command_id,
   }
+}
+
+/**
+ * Inventory-integration entry point: identical to
+ * recoverStaleAutoPauseForZeroStock but the authoritative inventory-source
+ * binding is mandatory (fail closed). Recovery is authorized only if, in the
+ * same atomic statement, the connection is the exact active INVENTORY
+ * connection, the listing's product SKU equals the bound SKU, the connection's
+ * latest import is complete (SUCCESS/NO_CHANGE, non-empty, not older than
+ * ZERO_STOCK_IMPORT_MAX_AGE_MS, and the bound run when one is given) and no
+ * source item for (connection, SKU) has stock above zero.
+ */
+export async function recoverStaleAutoPauseForZeroStockBound(
+  database: Database,
+  listingId: string,
+  snapshot: ZeroStockRecoverySnapshot,
+  scope: OwnershipScope,
+  lease: PublicationLease,
+  binding: ZeroStockInventoryBinding | null | undefined,
+): Promise<ZeroStockRecoveryResult | null> {
+  if (!binding
+    || typeof binding.connectionId !== 'string' || !UUID_PATTERN.test(binding.connectionId)
+    || typeof binding.sku !== 'string' || binding.sku.trim() === ''
+    || (binding.importRunId != null && (typeof binding.importRunId !== 'string' || !UUID_PATTERN.test(binding.importRunId)))) {
+    return null
+  }
+  return recoverStaleAutoPauseForZeroStock(database, listingId, snapshot, scope, lease, binding)
 }

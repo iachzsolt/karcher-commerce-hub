@@ -6,12 +6,12 @@ import { loadAllegroPricePolicies } from './allegro-price-policy-store.js'
 import { shouldRestoreLockedBaseAfterPriceSchedule, shouldWriteAllegroPrice } from './allegro-price-policy.js'
 import { compareObservedStock, observedStockMatches } from './allegro-stock-policy.js'
 import { readStockOwnershipSnapshot, reconcileStockOwnership } from './allegro-stock-ownership.js'
-import { executePublicationOperation, withPublicationLease, type PublicationTarget, type PublicationResult } from './allegro-publication-operation.js'
+import { executePublicationOperation, mapPublicationResultToPushStatus, withPublicationLease, type PublicationLease, type PublicationTarget, type PublicationResult } from './allegro-publication-operation.js'
 import { createPublicationLeaseStore, readPublicationSnapshot, recordPublicationAudit, latestPublicationCommand, persistPublicationObservation, publicationCommandAttemptedAt } from './allegro-publication-store.js'
 import { lookupPublicationTask, publicationCommandDiagnostic, type PublicationTaskLookup } from './allegro-publication-task.js'
 import { getCommerceHubUser } from './access-auth.js'
 import { decryptSecret, encryptSecret } from './token-crypto.js'
-import { applyAllegroDesiredStock, resolveAllegroInventoryRows, syncAllegroInventoryRows } from './allegro-inventory-sync.js'
+import { applyAllegroDesiredStock, resolveAllegroInventoryRows, runStaleZeroStockRecovery, syncAllegroInventoryRows } from './allegro-inventory-sync.js'
 import { assertInventoryExecutionLease, assertInventoryExecutionLeaseOwned, type InventoryExecutionLease } from './inventory-execution-lease.js'
 import { logDiagnostic, tracePhase } from './inventory-resume-diagnostics.js'
 import { lookupOfferDetail, offerDebugUpstreamError } from './allegro-offer-detail.js'
@@ -1578,6 +1578,27 @@ allegroAuth.post('/inventory-sync', async (context) => {
                 encodeURIComponent(listingId),
             )
           },
+
+        /*
+         * Stale zero-stock auto-pause recovery and END dispatch under one
+         * publication lease. Bound to THIS request's inventory connection;
+         * the END goes through the same executeAllegroPublicationTarget as
+         * /push-status (same write-safety, scope and journal rules).
+         */
+        recoverStaleZeroStock:
+          async (input) => runStaleZeroStockRecovery(
+            {
+              database: db,
+              leases: createPublicationLeaseStore(db),
+              scope: input.scope,
+              connectionId: body.connectionId!,
+              runId: body.runId ?? null,
+              assertExecutionOwned,
+              preflight: () => { assertAllegroWriteSafety() },
+              execute: (publicationTarget, lease) => executeAllegroPublicationTarget(publicationTarget, undefined, { lease }),
+            },
+            input,
+          ),
 
         refresh:
           async (listingIds?: string[]) => {
@@ -9201,7 +9222,8 @@ async function readAllegroPublication(offerId: string, accessToken: string) {
 
 /** Shared by the normal endpoint and an explicitly approved, exact-target one-time runner. */
 export async function executeAllegroPublicationTarget(target: PublicationTarget,
-  remediation?: { confirm: boolean; expectedIntentVersion: string }): Promise<PublicationResult> {
+  remediation?: { confirm: boolean; expectedIntentVersion: string },
+  options?: { lease?: PublicationLease }): Promise<PublicationResult> {
   const environment = assertAllegroWriteSafety()
   const session = currentSession!
   const apiUrl = process.env.ALLEGRO_API_URL
@@ -9266,6 +9288,7 @@ export async function executeAllegroPublicationTarget(target: PublicationTarget,
     remediation: Boolean(remediation),
     intentVersion: remediation?.expectedIntentVersion ?? snapshot.intentVersion,
     publicationIntentId: snapshot.publicationIntentId ?? null,
+    ...(options?.lease ? { lease: options.lease } : {}),
   })
 }
 
@@ -9277,16 +9300,8 @@ allegroAuth.post('/push-status/:listingId', async (context) => {
   if (!row) return context.json({ status: 'error', message: 'Listing outside connected account scope' }, 404)
   if (!['ACTIVE', 'INACTIVE'].includes(row.desiredPublication ?? '')) return context.json({ status: 'error', message: 'Desired publication status must be ACTIVE or INACTIVE' }, 400)
   const result = await executeAllegroPublicationTarget(row)
-  const ok = result.outcome === 'FIXED' || result.outcome === 'ALREADY_FIXED'
-  return context.json({ ...result, status: ok ? 'ok' : result.outcome === 'PENDING_TIMEOUT' ? 'pending' : 'error',
-    skipped: result.outcome === 'ALREADY_FIXED' || result.outcome === 'SKIPPED_SAFETY',
-    listingId: row.listingId, offerId: row.offerId, desiredPublicationStatus: row.desiredPublication,
-    action: row.desiredPublication === 'ACTIVE' ? 'ACTIVATE' : 'END',
-    message: result.reason ?? result.outcome,
-  }, ok ? 200 : result.outcome === 'PENDING_TIMEOUT' ? 202 : result.outcome === 'SKIPPED_SAFETY' ? 409
-    // A refused (not accepted) command due to rate limiting keeps HTTP 429 so the
-    // inventory slice applies its existing rate-limit stop and cooldown.
-    : result.outcome === 'FAILED' && result.reason === 'RATE_LIMITED' ? 429 : 502)
+  const response = mapPublicationResultToPushStatus(result, { listingId: row.listingId, offerId: row.offerId, desiredPublication: row.desiredPublication })
+  return context.json(response.body, response.httpStatus)
 })
 allegroAuth.post(
   '/stop-price-schedule/:scheduleId',

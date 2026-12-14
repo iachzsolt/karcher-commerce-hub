@@ -169,6 +169,15 @@ export async function executePublicationOperation(target: PublicationTarget, ada
     remediation?: boolean
     attempts?: number
     now?: Date
+    /**
+     * A lease handle already held by the caller (from withPublicationLease).
+     * When present the executor neither acquires nor releases a lease: it
+     * only renews this one before every external call. A handle that is not
+     * live or does not belong to exactly this target is refused before any
+     * external call or ATTEMPTED journal entry. Absent: the executor acquires
+     * and releases its own lease (unchanged behavior).
+     */
+    lease?: PublicationLease
   }): Promise<PublicationResult> {
   const action = options.action
   if (options.remediation && action !== 'END') return { outcome: 'SKIPPED_SAFETY', reason: 'REMEDIATION_END_ONLY' }
@@ -176,7 +185,7 @@ export async function executePublicationOperation(target: PublicationTarget, ada
   let activeCommand: PublicationCommand | null = null
   let dispatchMayHaveStarted = false
   let dispatchAmbiguous = false
-  const run = await withPublicationLease<PublicationResult>(adapter.leases, target, async assertOwned => {
+  const operation = async (assertOwned: () => Promise<void>): Promise<PublicationResult> => {
     const check = async () => {
       const snapshot = await adapter.readLocal()
       return publicationSafetyReason(target, snapshot, action, options.intentVersion, options.remediation === true) ??
@@ -327,8 +336,59 @@ export async function executePublicationOperation(target: PublicationTarget, ada
         commandId: activeCommand?.commandId, ...(activeCommand ? { intentId: activeCommand.intentId ?? null } : {}), reason }).catch(() => undefined)
       return { outcome: safety ? 'SKIPPED_SAFETY' : 'REMOTE_UNAVAILABLE', reason, commandId: activeCommand?.commandId }
     }
-  })
+  }
+  if (options.lease !== undefined) {
+    const held = resolvePublicationLease(options.lease)
+    if (!held || held.name !== publicationLeaseName(target)
+      || held.target.accountId !== target.accountId
+      || held.target.listingId !== target.listingId
+      || held.target.offerId !== target.offerId) {
+      await adapter.audit({ action, status: 'SKIPPED_SAFETY', reason: 'PUBLICATION_LEASE_INVALID' }).catch(() => undefined)
+      return { outcome: 'SKIPPED_SAFETY', reason: 'PUBLICATION_LEASE_INVALID' }
+    }
+    // Caller-owned lease: renew (never acquire/release); an expired or taken-over holder stops.
+    return operation(async () => {
+      if (!await adapter.leases.renew(held.name, held.owner)) throw new Error('PUBLICATION_LEASE_LOST')
+    })
+  }
+  const run = await withPublicationLease<PublicationResult>(adapter.leases, target, assertOwned => operation(assertOwned))
   if (run) return run
   await adapter.audit({ action, status: 'SKIPPED_SAFETY', reason: 'PUBLICATION_OPERATION_BUSY' }).catch(() => undefined)
   return { outcome: 'SKIPPED_SAFETY', reason: 'PUBLICATION_OPERATION_BUSY' }
+}
+
+export type PushStatusHttpStatus = 200 | 202 | 409 | 429 | 502
+export type PushStatusResponse = {
+  httpStatus: PushStatusHttpStatus
+  body: PublicationResult & {
+    status: 'ok' | 'pending' | 'error'
+    skipped: boolean
+    listingId: string
+    offerId: string
+    desiredPublicationStatus: string | null
+    action: PublicationAction
+    message: string
+  }
+}
+
+/**
+ * The single mapping from a PublicationResult to the /push-status response
+ * (HTTP status and body). Used by the route and by any in-process caller that
+ * must behave exactly like the route.
+ */
+export function mapPublicationResultToPushStatus(result: PublicationResult,
+  row: { listingId: string; offerId: string; desiredPublication: string | null }): PushStatusResponse {
+  const ok = result.outcome === 'FIXED' || result.outcome === 'ALREADY_FIXED'
+  const httpStatus: PushStatusHttpStatus = ok ? 200 : result.outcome === 'PENDING_TIMEOUT' ? 202 : result.outcome === 'SKIPPED_SAFETY' ? 409
+    // A refused (not accepted) command due to rate limiting keeps HTTP 429 so the
+    // inventory slice applies its existing rate-limit stop and cooldown.
+    : result.outcome === 'FAILED' && result.reason === 'RATE_LIMITED' ? 429 : 502
+  return {
+    httpStatus,
+    body: { ...result, status: ok ? 'ok' : result.outcome === 'PENDING_TIMEOUT' ? 'pending' : 'error',
+      skipped: result.outcome === 'ALREADY_FIXED' || result.outcome === 'SKIPPED_SAFETY',
+      listingId: row.listingId, offerId: row.offerId, desiredPublicationStatus: row.desiredPublication,
+      action: row.desiredPublication === 'ACTIVE' ? 'ACTIVATE' : 'END',
+      message: result.reason ?? result.outcome },
+  }
 }
