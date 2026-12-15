@@ -457,3 +457,55 @@ void describe('duplicate Allegro stock mutation prevention across a retried unit
     assert.equal('commandId' in retried ? retried.commandId : null, 'cmd-1')
   })
 })
+
+
+void describe('Durable plan transition regression', () => {
+  function transitionCursor() {
+    const cursor = cursorFor(listingIds(10))
+    const skipped = planFor([])
+    skipped.accountId = 'account-skipped'
+    skipped.skippedReason = 'NO_AUTO_STOCK_SYNC_LISTINGS'
+    cursor.plans.unshift(skipped)
+    return cursor
+  }
+
+  void it('persists the next plan before dispatch', async () => {
+    const fake = fakeInventorySync()
+    const run = durableRun(transitionCursor(), fake.transport)
+
+    await run.tick()
+
+    assert.equal(fake.calls.length, 0)
+    assert.equal(run.durable.state.status, 'RUNNING')
+
+    const persisted = readInventoryRefreshCursor(
+      run.durable.state.automationDetailsJson
+    )
+
+    assert.ok(persisted)
+    assert.equal(persisted.planIndex, 1)
+
+    await run.tick()
+
+    assert.equal(fake.calls.length, 1)
+    assert.deepEqual(fake.calls[0], listingIds(10))
+    assert.equal(run.durable.state.status, 'COMPLETED')
+  })
+
+  void it('does not dispatch when transition persistence fails', async () => {
+    const fake = fakeInventorySync()
+    const run = durableRun(transitionCursor(), fake.transport, {
+      failPersistOnCall: 1,
+    })
+
+    await assert.rejects(run.tick(), /fetch failed/)
+    assert.equal(fake.calls.length, 0)
+
+    await run.tick()
+    assert.equal(fake.calls.length, 0)
+
+    await run.tick()
+    assert.equal(fake.calls.length, 1)
+    assert.equal(run.durable.state.status, 'COMPLETED')
+  })
+})

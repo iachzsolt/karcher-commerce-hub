@@ -652,17 +652,20 @@ export async function runInventoryRefreshSlice(
   let nextAdvanceAt = now()
   let mutationAttempts = 0
   let unitsExecuted = 0
+  let cursorAdvanced = false
 
   while (cursor.planIndex < cursor.plans.length) {
     const plan = cursor.plans[cursor.planIndex]
 
     if (plan.kind === 'UNSUPPORTED' || plan.skippedReason) {
       cursor.planIndex += 1
+      cursorAdvanced = true
       continue
     }
 
     if (plan.batchIndex >= plan.batches.length) {
       cursor.planIndex += 1
+      cursorAdvanced = true
       continue
     }
 
@@ -673,11 +676,12 @@ export async function runInventoryRefreshSlice(
       plan.batchIndex += 1
       plan.completedListingIds = []
       plan.partial = createEmptyBatchState()
+      cursorAdvanced = true
       continue
     }
 
     // Durable checkpoint: one execution unit per slice.
-    if (unitsExecuted > 0) break
+    if (unitsExecuted > 0 || cursorAdvanced) break
 
     const listingResolutionStartedAt = performance.now()
     const remaining = remainingBatchListingIds(plan)
@@ -812,6 +816,7 @@ export async function runInventoryRefreshSlice(
       plan.batchIndex += 1
       plan.completedListingIds = []
       plan.partial = createEmptyBatchState()
+      cursorAdvanced = true
       continue
     }
 
