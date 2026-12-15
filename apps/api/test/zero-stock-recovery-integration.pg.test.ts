@@ -258,6 +258,8 @@ type Ctx = {
   importRunId?: string | null
   runId?: string | null
   findImportRunId?: typeof findInventoryImportRunIdForRun
+  resolveValidatedImport?: () => Promise<string>
+  assertSourceSafe?: (listingId: string) => Promise<void>
   omitRecover?: boolean
   recoverThrows?: (listingId: string) => Error | null
   executeOverride?: (target: PublicationTarget, lease: PublicationLease, run: () => Promise<PublicationResult>, s: SeededListing) => Promise<PublicationResult>
@@ -277,6 +279,7 @@ function stub(ctx: Ctx, stale: Stale): AllegroInventoryAdapter {
     return { ok: mapped.httpStatus >= 200 && mapped.httpStatus < 300, status: mapped.httpStatus, details: mapped.body }
   }
   const adapter: AllegroInventoryAdapter = {
+    ...(ctx.assertSourceSafe ? { assertSourceSafe: ctx.assertSourceSafe } : {}),
     pushStock: async listingId => { ctx.calls.push(`pushStock:${listingId}`); return { ok: true, status: 200, details: { status: 'ok' } } },
     pushStatus,
     reconcileOwnership: async () => ({ cleared: false }),
@@ -295,6 +298,7 @@ function stub(ctx: Ctx, stale: Stale): AllegroInventoryAdapter {
         importRunId: ctx.importRunId === undefined ? stale.importRunId : ctx.importRunId,
         runId: ctx.runId,
         findImportRunId: ctx.findImportRunId,
+        resolveValidatedImport: ctx.resolveValidatedImport,
         assertExecutionOwned: async () => {
           ctx.executionChecks += 1
           if (ctx.failExecutionCheckAt === ctx.executionChecks) throw new Error('EXECUTION_LEASE_LOST')
@@ -696,7 +700,7 @@ describe('classification and budget', () => {
 
   it('execution lease lost BEFORE dispatch (after the recovery commit): no PUT, refund, row is PENDING_AUTOMATIC; (d) retry ENDs exactly once', async () => {
     const stale = await seedStale()
-    const ctx = newCtx({ failExecutionCheckAt: 2 })
+    const ctx = newCtx({ failExecutionCheckAt: 3 })
     ctx.allegro.remote.set(stale.s.offerId, 'ACTIVE')
     const first = await runStale(stale, ctx)
     assert.equal(first.outcome.status, 'STALE_AUTO_PAUSE_RECOVERY_FAILED')
@@ -724,7 +728,7 @@ describe('classification and budget', () => {
 
   it('(b) retry with positive stock after a committed recovery reverts the END intent, no END PUT', async () => {
     const stale = await seedStale()
-    const ctx = newCtx({ failExecutionCheckAt: 2 })
+    const ctx = newCtx({ failExecutionCheckAt: 3 })
     await runStale(stale, ctx)
     await assertPendingAutomatic(stale)
 
@@ -740,7 +744,7 @@ describe('classification and budget', () => {
 
   it('(c) a manual decision made before the retry: no END', async () => {
     const stale = await seedStale()
-    const ctx = newCtx({ failExecutionCheckAt: 2 })
+    const ctx = newCtx({ failExecutionCheckAt: 3 })
     await runStale(stale, ctx)
     await assertPendingAutomatic(stale)
     await t.pg.query(
@@ -967,11 +971,238 @@ describe('production wiring', () => {
     const auth = source('allegro-auth.ts')
     const route = auth.slice(auth.indexOf("allegroAuth.post('/inventory-sync'"), auth.indexOf("allegroAuth.get('/connect'"))
     assert.ok(route.includes('recoverStaleZeroStock:'), 'adapter method wired inside /inventory-sync')
-    assert.ok(route.includes('executeAllegroPublicationTarget(publicationTarget, undefined, { lease })'))
-    assert.ok(route.includes('assertExecutionOwned,'), 'execution lease assertion injected')
+    assert.match(route, /executeAllegroPublicationTarget\(\s*publicationTarget,\s*undefined,\s*\{\s*lease/)
+    assert.ok(route.includes('assertExecutionOwned: async () => {'), 'execution lease assertion injected')
+    assert.ok(route.includes('resolveValidatedImport: async () => {'))
+    assert.ok(route.includes('validateInventoryRefreshSource('))
     assert.ok(/if \(!currentSession\) \{\s*await restoreAllegroSession\(\)/.test(route), 'session restored at route entry (not env-gated)')
     // Scheduled and manual runs both reach this route through allegroAuth.request('/inventory-sync').
     assert.ok(source('platform-automation.ts').includes("'/inventory-sync'"))
     assert.ok(auth.includes('mapPublicationResultToPushStatus(result, {'), '/push-status uses the shared mapping')
+  })
+})
+
+
+describe('snapshot-bound inventory recovery safety', () => {
+  it('uses the validated import instead of the coordinator run id', async () => {
+    const stale = await seedStale()
+    let resolved = 0
+
+    const ctx = newCtx({
+      runId: randomUUID(),
+      findImportRunId: async () => {
+        assert.fail('Legacy parent lookup must not be used')
+      },
+      resolveValidatedImport: async () => {
+        resolved += 1
+        assert.equal(await publicationLeaseRows(stale.s), 1)
+        return stale.importRunId!
+      },
+    })
+
+    ctx.allegro.remote.set(stale.s.offerId, 'ACTIVE')
+
+    const { outcome } = await runStale(stale, ctx)
+
+    assert.equal(outcome.status, 'SUCCESS')
+    assert.equal(resolved, 1)
+    assert.equal(ctx.allegro.puts.length, 1)
+
+    const events = await journal(t.pg, stale.s.listingId)
+    const audit = events.find(e =>
+      e.event_type === 'OWNERSHIP' &&
+      e.metadata.reason === 'STALE_AUTO_PAUSE_RECOVERED_FOR_ZERO_STOCK'
+    )
+
+    assert.ok(audit)
+    assert.equal(audit.metadata.inventoryImportRunId, stale.importRunId)
+  })
+
+  it('refuses a changed snapshot under the publication lease', async () => {
+    const stale = await seedStale()
+    const before = await readDesired(t.pg, stale.s.listingId)
+
+    const ctx = newCtx({
+      resolveValidatedImport: async () => {
+        assert.equal(await publicationLeaseRows(stale.s), 1)
+        throw new Error('INVENTORY_SOURCE_SNAPSHOT_CHANGED')
+      },
+    })
+
+    const { outcome, slice } = await runStale(stale, ctx)
+
+    assert.equal(outcome.status, 'STALE_AUTO_PAUSE_RECOVERY_FAILED')
+    assert.equal(outcome.reason, 'INVENTORY_SOURCE_SNAPSHOT_CHANGED')
+    assert.equal(slice.mutationAttempts, 0)
+    assert.equal(ctx.allegro.puts.length, 0)
+    assert.deepEqual(await readDesired(t.pg, stale.s.listingId), before)
+    assert.equal(await publicationLeaseRows(stale.s), 0)
+  })
+
+  it('refuses source failure at the new pre-recovery ownership check', async () => {
+    const stale = await seedStale()
+    const ctx = newCtx({ failExecutionCheckAt: 2 })
+
+    const { outcome, slice } = await runStale(stale, ctx)
+
+    assert.equal(outcome.status, 'STALE_AUTO_PAUSE_RECOVERY_FAILED')
+    assert.equal(outcome.reason, 'EXECUTION_LEASE_LOST')
+    assert.equal(slice.mutationAttempts, 0)
+    await assertStaleUntouched(stale, ctx)
+    assert.equal(await publicationLeaseRows(stale.s), 0)
+  })
+
+  it('does not create an automatic END intent after source rejection', async () => {
+    const normal = await seedNormal()
+    const before = await readDesired(t.pg, normal.s.listingId)
+    let checks = 0
+
+    const ctx = newCtx({
+      assertSourceSafe: async listingId => {
+        assert.equal(listingId, normal.s.listingId)
+        checks += 1
+        throw new Error('INVENTORY_SOURCE_IMPORT_STALE')
+      },
+    })
+
+    ctx.allegro.remote.set(normal.s.offerId, 'ACTIVE')
+
+    await assert.rejects(
+      runStale(normal, ctx),
+      /INVENTORY_SOURCE_IMPORT_STALE/,
+    )
+
+    assert.equal(checks, 1)
+    assert.equal(ctx.allegro.puts.length, 0)
+    assert.deepEqual(ctx.calls, [])
+    assert.deepEqual(await readDesired(t.pg, normal.s.listingId), before)
+  })
+})
+
+describe('source safety mutation budget', () => {
+  it('normal END rejection refunds the mutation slot and leaves state untouched', async () => {
+    const normal = await seedNormal()
+    const before = await readDesired(t.pg, normal.s.listingId)
+    const journalBefore = await attemptedEvents(normal.s)
+    const slice = createSliceBudget(INVENTORY_REFRESH_SLICE_DEFAULTS, 0)
+    let checks = 0
+
+    const ctx = newCtx({
+      assertSourceSafe: async listingId => {
+        assert.equal(listingId, normal.s.listingId)
+        checks += 1
+        throw new Error('INVENTORY_SOURCE_IMPORT_STALE')
+      },
+    })
+
+    ctx.allegro.remote.set(normal.s.offerId, 'ACTIVE')
+
+    const row = await inventoryRow(normal.s, normal.sku, 0)
+
+    await assert.rejects(
+      runSync([row], stub(ctx, normal), {
+        scope: scopeOf(normal.s),
+        slice,
+      }),
+      /INVENTORY_SOURCE_IMPORT_STALE/,
+    )
+
+    assert.equal(checks, 1)
+    assert.equal(slice.mutationAttempts, 0)
+    assert.equal(ctx.allegro.puts.length, 0)
+    assert.deepEqual(ctx.calls, [])
+    assert.deepEqual(await readDesired(t.pg, normal.s.listingId), before)
+    assert.deepEqual(await attemptedEvents(normal.s), journalBefore)
+  })
+
+  it('ACTIVATE rejection refunds the mutation slot and preserves confirmed END ownership', async () => {
+    const normal = await seedNormal()
+    const initial = newCtx()
+
+    initial.allegro.remote.set(normal.s.offerId, 'ACTIVE')
+
+    const ended = await runStale(normal, initial)
+
+    assert.equal(ended.outcome.status, 'SUCCESS')
+    assert.equal(initial.allegro.puts.length, 1)
+    assert.equal(initial.allegro.puts[0].action, 'END')
+
+    await setRemotePublication(t.pg, normal.s.listingId, 'ENDED')
+
+    await t.pg.query(
+      'update listing_remote_states set stock_available = $2 where listing_id = $1',
+      [normal.s.listingId, 10],
+    )
+
+    const before = await readDesired(t.pg, normal.s.listingId)
+    assert.equal(before.stock_auto_paused, true)
+    assert.equal(before.desired_publication_status, 'INACTIVE')
+
+    const journalBefore = await attemptedEvents(normal.s)
+    const slice = createSliceBudget(INVENTORY_REFRESH_SLICE_DEFAULTS, 0)
+    let checks = 0
+
+    const ctx = newCtx({
+      allegro: initial.allegro,
+      assertSourceSafe: async listingId => {
+        assert.equal(listingId, normal.s.listingId)
+        checks += 1
+        throw new Error('INVENTORY_SOURCE_SNAPSHOT_CHANGED')
+      },
+    })
+
+    const row = await inventoryRow(normal.s, normal.sku, 10)
+
+    assert.equal(row.remoteStock, row.targetStock)
+
+    await assert.rejects(
+      runSync([row], stub(ctx, normal), {
+        scope: scopeOf(normal.s),
+        slice,
+      }),
+      /INVENTORY_SOURCE_SNAPSHOT_CHANGED/,
+    )
+
+    assert.equal(checks, 1)
+    assert.equal(slice.mutationAttempts, 0)
+    assert.equal(ctx.allegro.puts.length, 1, 'only the initial END')
+    assert.deepEqual(ctx.calls, [])
+    assert.deepEqual(await readDesired(t.pg, normal.s.listingId), before)
+    assert.deepEqual(await attemptedEvents(normal.s), journalBefore)
+  })
+})
+
+describe('guarded recovery slice interruption', () => {
+  it('aborts on a changed snapshot and refunds the unused mutation slot', async () => {
+    const stale = await seedStale()
+    const before = await readDesired(t.pg, stale.s.listingId)
+    const journalBefore = await attemptedEvents(stale.s)
+    const slice = createSliceBudget(INVENTORY_REFRESH_SLICE_DEFAULTS, 0)
+
+    const ctx = newCtx({
+      assertSourceSafe: async () => {},
+      resolveValidatedImport: async () => {
+        assert.equal(await publicationLeaseRows(stale.s), 1)
+        throw new Error('INVENTORY_SOURCE_SNAPSHOT_CHANGED')
+      },
+    })
+
+    ctx.allegro.remote.set(stale.s.offerId, 'ACTIVE')
+
+    const row = await inventoryRow(stale.s, stale.sku, 0)
+
+    await assert.rejects(
+      runSync([row], stub(ctx, stale), {
+        scope: scopeOf(stale.s),
+        slice,
+      }),
+      /INVENTORY_SOURCE_SNAPSHOT_CHANGED/,
+    )
+
+    assert.equal(slice.mutationAttempts, 0)
+    assert.equal(ctx.allegro.puts.length, 0)
+    assert.deepEqual(await readDesired(t.pg, stale.s.listingId), before)
+    assert.deepEqual(await attemptedEvents(stale.s), journalBefore)
+    assert.equal(await publicationLeaseRows(stale.s), 0)
   })
 })

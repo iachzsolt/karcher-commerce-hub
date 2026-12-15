@@ -64,6 +64,7 @@ export type InventorySyncRequestInput = {
    * Legacy/scheduled callers simply omit it.
    */
   runId?: string
+  sourceSnapshotId?: string
 }
 
 export function buildInventorySyncRequest(
@@ -80,6 +81,9 @@ export function buildInventorySyncRequest(
       ? { executionMode: input.executionMode }
       : {}),
     ...(input.runId ? { runId: input.runId } : {}),
+    ...(input.sourceSnapshotId
+      ? { sourceSnapshotId: input.sourceSnapshotId }
+      : {}),
   }
 }
 
@@ -716,6 +720,7 @@ export async function runInventoryRefreshSlice(
             executionLease: options.executionLease,
             executionMode: 'SLICED',
             runId: cursor.runId,
+            sourceSnapshotId: cursor.sourceSnapshotId,
           }),
         ),
       ),

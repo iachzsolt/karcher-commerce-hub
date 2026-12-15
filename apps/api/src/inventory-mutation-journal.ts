@@ -429,6 +429,7 @@ export type StockMutationPorts = {
   /** Must throw when this executor no longer owns the execution lease. */
   assertOwned: () => Promise<void>
   newCommandId: () => string
+  beforeNewDispatch?: () => Promise<string | null>
   /** Called synchronously immediately before the remote PUT leaves the process. */
   onDispatch?: () => void
   /**
@@ -516,6 +517,7 @@ export async function executeStockMutation(
   const dispatchAndTrack = async (
     commandId: string,
     fromStock: number | null,
+    recoveredCommand = false,
   ): Promise<StockMutationOutcome> => {
     /*
      * Lease boundary: throwing here leaves the durable
@@ -539,6 +541,37 @@ export async function executeStockMutation(
     }
 
     await ports.assertOwned()
+
+    if (ports.beforeNewDispatch) {
+      const sourceReason = await ports.beforeNewDispatch()
+      await ports.assertOwned()
+
+      if (sourceReason) {
+        // A recovered command may have an ambiguous dispatch history.
+        // Blocking a retransmission must not terminalize that command.
+        if (recoveredCommand) {
+          return {
+            status: 'SKIPPED',
+            reason: sourceReason,
+            commandId,
+          }
+        }
+
+        await ports.record({
+          ...base,
+          status: 'CANCELLED_BEFORE_SEND',
+          commandId,
+          fromStock,
+          reason: sourceReason,
+        })
+
+        return {
+          status: 'SKIPPED',
+          reason: sourceReason,
+          commandId,
+        }
+      }
+    }
 
     ports.onDispatch?.()
 
@@ -747,7 +780,11 @@ export async function executeStockMutation(
      * ABSENT: the command was provably never accepted remotely,
      * so re-dispatching the SAME commandId cannot duplicate it.
      */
-    return dispatchAndTrack(reusable.commandId, reusable.fromStock ?? input.observedStock)
+    return dispatchAndTrack(
+      reusable.commandId,
+      reusable.fromStock ?? input.observedStock,
+      true,
+    )
   }
 
   /*
@@ -762,6 +799,15 @@ export async function executeStockMutation(
   /*
    * 3. Persist durable intent BEFORE dispatch.
    */
+  if (ports.beforeNewDispatch) {
+    const sourceReason = await ports.beforeNewDispatch()
+    await ports.assertOwned()
+
+    if (sourceReason) {
+      return { status: 'SKIPPED', reason: sourceReason }
+    }
+  }
+
   const commandId = ports.newCommandId()
 
   try {

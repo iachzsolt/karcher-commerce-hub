@@ -505,7 +505,8 @@ void describe('allegro-only slice execution', () => {
 
     assert.equal(captured.cursor?.runId, SYNC_RUN_ID)
     assert.equal(captured.cursor?.connectionId, CONNECTION_ID)
-    assert.equal(leaseChecks(), 1)
+    // Ownership is checked before validation, advance and persistence.
+    assert.equal(leaseChecks(), 3)
     assert.equal(result.status, 'COMPLETED')
     assert.equal(result.importStatus, 'ALLEGRO_ONLY')
     assert.equal(result.rowsImported, 0)

@@ -1,3 +1,11 @@
+import { createRecoveryDatabase } from './recovery-database.js'
+import { persistInventoryRefreshState } from './inventory-refresh-persistence.js'
+import {
+  bindInventoryRefreshSource,
+  loadInventoryRefreshSourceEvidence,
+  validateInventoryRefreshSource,
+} from './inventory-refresh-source-store.js'
+
 import { createHash, randomUUID } from 'node:crypto'
 
 import {
@@ -381,6 +389,17 @@ const databaseUrl = process.env.DATABASE_URL
 const db = databaseUrl
   ? createDatabase(databaseUrl)
   : null
+
+const inventoryPersistenceDb = databaseUrl
+  ? createRecoveryDatabase(databaseUrl)
+  : null
+
+function requireInventoryPersistenceDatabase() {
+  if (!inventoryPersistenceDb) {
+    throw new Error('Inventory persistence database unavailable')
+  }
+  return inventoryPersistenceDb
+}
 
 const GOOGLE_SHEETS_SCOPE =
   'https://www.googleapis.com/auth/spreadsheets.readonly'
@@ -1696,7 +1715,15 @@ export async function beginAllegroOnlyInventorySync(input: {
         await lease.assertOwned()
       }
       const persist = async (state: InventoryRefreshState) => {
-        await database.update(dataConnectionRuns).set(state).where(eq(dataConnectionRuns.id, runId))
+        await persistInventoryRefreshState(
+          requireInventoryPersistenceDatabase(),
+          {
+            connectionId: input.connectionId,
+            runId,
+            lease: { name: lease.name, ownerId: lease.ownerId },
+            state,
+          },
+        )
       }
 
       const state: InventoryRefreshState = {
@@ -1720,7 +1747,21 @@ export async function beginAllegroOnlyInventorySync(input: {
       // No import, no catalog hook, no feed generation
       await assertOwned()
 
+      const { evidence } = await loadInventoryRefreshSourceEvidence(
+        database, input.connectionId, null,
+      )
+
+      const binding = await bindInventoryRefreshSource(
+        database, input.connectionId, evidence.latestImportId ?? '',
+      )
+
+      await assertOwned()
+
       const cursor = await buildInventoryRefreshCursor(database, input.connectionId, runId)
+
+      if (binding.ok) {
+        cursor.sourceSnapshotId = binding.snapshotId
+      }
 
       /*
        * Persist the frozen plan before the first slice so a crash
@@ -1736,6 +1777,11 @@ export async function beginAllegroOnlyInventorySync(input: {
 
       let result = await executeInventoryRefreshSlice({
         trigger, runId, cursor, state, assertOwned, persist, advance,
+        validateSource: next => binding.ok
+          ? validateInventoryRefreshSource(
+              database, input.connectionId, next.sourceSnapshotId ?? null,
+            )
+          : Promise.resolve(binding),
       })
 
       if (trigger === 'SCHEDULED') {
@@ -1743,6 +1789,9 @@ export async function beginAllegroOnlyInventorySync(input: {
           result,
           runSlice: currentState => executeInventoryRefreshSlice({
             trigger, runId, cursor, state: currentState, assertOwned, persist, advance,
+            validateSource: next => validateInventoryRefreshSource(
+              database, input.connectionId, next.sourceSnapshotId ?? null,
+            ),
           }),
         })
       }
@@ -1787,7 +1836,15 @@ export async function beginSlicedInventoryRefresh(input: {
         await lease.assertOwned()
       }
       const persist = async (state: InventoryRefreshState) => {
-        await database.update(dataConnectionRuns).set(state).where(eq(dataConnectionRuns.id, runId))
+        await persistInventoryRefreshState(
+          requireInventoryPersistenceDatabase(),
+          {
+            connectionId: input.connectionId,
+            runId,
+            lease: { name: lease.name, ownerId: lease.ownerId },
+            state,
+          },
+        )
       }
 
       const state: InventoryRefreshState = {
@@ -1803,6 +1860,7 @@ export async function beginSlicedInventoryRefresh(input: {
       const importedResponse = { ok: importedResult.status >= 200 && importedResult.status < 300 }
       const imported = importedResult.body as {
         status?: string; rowsImported?: number; changedItemCount?: number; error?: string
+        importRunId?: string
       }
 
       state.importStatus = imported.status ?? null
@@ -1834,7 +1892,17 @@ export async function beginSlicedInventoryRefresh(input: {
 
       await assertOwned()
 
+      const binding = await bindInventoryRefreshSource(
+        database, input.connectionId, imported.importRunId ?? '',
+      )
+
+      await assertOwned()
+
       const cursor = await buildInventoryRefreshCursor(database, input.connectionId, runId)
+
+      if (binding.ok) {
+        cursor.sourceSnapshotId = binding.snapshotId
+      }
 
       /*
        * Persist the frozen plan before the first slice so a crash
@@ -1850,6 +1918,11 @@ export async function beginSlicedInventoryRefresh(input: {
 
       let result = await executeInventoryRefreshSlice({
         trigger, runId, cursor, state, assertOwned, persist, advance,
+        validateSource: next => binding.ok
+          ? validateInventoryRefreshSource(
+              database, input.connectionId, next.sourceSnapshotId ?? null,
+            )
+          : Promise.resolve(binding),
       })
 
       if (trigger === 'SCHEDULED') {
@@ -1857,6 +1930,9 @@ export async function beginSlicedInventoryRefresh(input: {
           result,
           runSlice: currentState => executeInventoryRefreshSlice({
             trigger, runId, cursor, state: currentState, assertOwned, persist, advance,
+            validateSource: next => validateInventoryRefreshSource(
+              database, input.connectionId, next.sourceSnapshotId ?? null,
+            ),
           }),
         })
       }
@@ -2030,7 +2106,15 @@ async function advanceSlicedInventoryRefresh(input: {
           'resume.cursor-persistence',
           { ...diagnostics, status: state.status },
           async () => {
-            await database.update(dataConnectionRuns).set(state).where(eq(dataConnectionRuns.id, input.runId))
+            await persistInventoryRefreshState(
+              requireInventoryPersistenceDatabase(),
+              {
+                connectionId: input.connectionId,
+                runId: input.runId,
+                lease: { name: lease.name, ownerId: lease.ownerId },
+                state,
+              },
+            )
           },
         )
       }
@@ -2055,6 +2139,18 @@ async function advanceSlicedInventoryRefresh(input: {
       let result = await executeInventoryRefreshSlice({
         trigger: input.trigger, runId: input.runId, cursor, state: runStateFromRow(run),
         assertOwned, persist, advance,
+        validateSource: async next => {
+          if (
+            next.runId !== input.runId ||
+            next.connectionId !== input.connectionId
+          ) {
+            return { ok: false, reason: 'CURSOR_SCOPE_MISMATCH' }
+          }
+
+          return validateInventoryRefreshSource(
+            database, input.connectionId, next.sourceSnapshotId ?? null,
+          )
+        },
       })
 
       if (input.trigger === 'SCHEDULED') {
@@ -2063,6 +2159,18 @@ async function advanceSlicedInventoryRefresh(input: {
           runSlice: currentState => executeInventoryRefreshSlice({
             trigger: input.trigger, runId: input.runId, cursor,
             state: currentState, assertOwned, persist, advance,
+            validateSource: async next => {
+              if (
+                next.runId !== input.runId ||
+                next.connectionId !== input.connectionId
+              ) {
+                return { ok: false, reason: 'CURSOR_SCOPE_MISMATCH' }
+              }
+
+              return validateInventoryRefreshSource(
+                database, input.connectionId, next.sourceSnapshotId ?? null,
+              )
+            },
           }),
         })
       }
@@ -3032,6 +3140,7 @@ async function executeInventoryImport(
 
         return inventoryImportResponse({
           status: 'NO_CHANGE',
+          importRunId: run.id,
           rowsRead:
             analysis.rowsRead,
           rowsImported:
@@ -3109,6 +3218,7 @@ async function executeInventoryImport(
 
       return inventoryImportResponse({
         status: 'SUCCESS',
+        importRunId: run.id,
         rowsRead:
           analysis.rowsRead,
         rowsImported:

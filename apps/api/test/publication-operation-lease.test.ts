@@ -250,3 +250,63 @@ test('mapPublicationResultToPushStatus: every outcome maps exactly like the /pus
   assert.equal(activate.body.action, 'ACTIVATE')
   assert.equal(activate.body.desiredPublicationStatus, 'ACTIVE')
 })
+
+test('source guard refuses publication before ATTEMPTED', async () => {
+  const f = fixture()
+  let checks = 0
+
+  const result = await executePublicationOperation(
+    target,
+    f.adapter,
+    {
+      ...options,
+      beforeNewDispatch: async () => {
+        checks += 1
+        return 'INVENTORY_SOURCE_IMPORT_STALE'
+      },
+    },
+  )
+
+  assert.equal(checks, 1)
+  assert.equal(result.outcome, 'SKIPPED_SAFETY')
+  assert.equal(result.reason, 'INVENTORY_SOURCE_IMPORT_STALE')
+  assert.equal(f.sent.length, 0)
+  assert.equal(
+    f.audits.filter(event => event.status === 'ATTEMPTED').length,
+    0,
+  )
+})
+
+test('source guard cancels publication when snapshot changes before send', async () => {
+  const f = fixture()
+  let checks = 0
+
+  const result = await executePublicationOperation(
+    target,
+    f.adapter,
+    {
+      ...options,
+      beforeNewDispatch: async () => {
+        checks += 1
+        return checks === 1
+          ? null
+          : 'INVENTORY_SOURCE_SNAPSHOT_CHANGED'
+      },
+    },
+  )
+
+  assert.equal(checks, 2)
+  assert.equal(result.outcome, 'SKIPPED_SAFETY')
+  assert.equal(result.reason, 'INVENTORY_SOURCE_SNAPSHOT_CHANGED')
+  assert.equal(f.sent.length, 0)
+  assert.equal(
+    f.audits.filter(event => event.status === 'ATTEMPTED').length,
+    1,
+  )
+  assert.equal(
+    f.audits.filter(event =>
+      event.status === 'CANCELLED_BEFORE_SEND'
+    ).length,
+    1,
+  )
+})

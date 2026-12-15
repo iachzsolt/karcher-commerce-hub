@@ -1,0 +1,251 @@
+.automation-health-panel {
+  min-width: 0;
+  color: #242424;
+}
+
+.automation-health-panel .allegro-overview-section-heading {
+  margin-bottom: 12px;
+}
+
+.automation-health-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 8px 18px;
+  border: 1px solid #ffee00;
+  border-radius: 6px;
+  background: #ffee00;
+  color: #171717;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.automation-health-refresh:hover:not(:disabled) {
+  background: #f2e200;
+  border-color: #f2e200;
+}
+
+.automation-health-refresh:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.automation-health-refresh:focus-visible,
+.automation-health-filters input:focus-visible,
+.automation-health-filters select:focus-visible,
+.automation-health-details summary:focus-visible {
+  outline: 2px solid #555;
+  outline-offset: 3px;
+}
+
+.automation-health-description {
+  margin: 0 0 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #666;
+}
+
+.automation-health-metric {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid #e3e3e3;
+  border-radius: 10px;
+  background: #fafafa;
+}
+
+.automation-health-metric-label {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #555;
+}
+
+.automation-health-metric-value {
+  display: block;
+  font-size: 28px;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.automation-health-metric-detail {
+  margin: 8px 0 0;
+  color: #666;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.automation-health-metric[data-tone="critical"] {
+  border-left: 3px solid #b42318;
+}
+
+.automation-health-metric[data-tone="critical"]
+.automation-health-metric-value {
+  color: #b42318;
+}
+
+.automation-health-metric[data-tone="warning"] {
+  border-left: 3px solid #b7791f;
+}
+
+.automation-health-metric[data-tone="warning"]
+.automation-health-metric-value {
+  color: #946200;
+}
+
+.automation-health-subheading {
+  margin: 20px 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.automation-health-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 20px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.automation-health-summary > div {
+  padding: 8px 0;
+  border-bottom: 1px solid #ededed;
+  overflow-wrap: anywhere;
+}
+
+.automation-health-details {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid #e5e5e5;
+}
+
+.automation-health-details > summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.automation-health-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 16px 0 12px;
+}
+
+.automation-health-filters input,
+.automation-health-filters select {
+  min-width: 0;
+  min-height: 36px;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border: 1px solid #d6d6d6;
+  border-radius: 6px;
+  background: #fff;
+  color: #242424;
+  font: inherit;
+  font-size: 13px;
+}
+
+.automation-health-filters input {
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+
+.automation-health-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid #e5e5e5;
+  border-radius: 8px;
+}
+
+.automation-health-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.automation-health-table thead {
+  background: #f5f5f5;
+}
+
+.automation-health-table th {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.automation-health-table tbody tr:hover {
+  background: #fafafa;
+}
+
+.automation-health-table small {
+  color: #666;
+  white-space: nowrap;
+}
+
+.automation-health-severity {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.automation-health-severity[data-severity="CRITICAL"] {
+  color: #b42318;
+}
+
+.automation-health-severity[data-severity="WARNING"] {
+  color: #946200;
+}
+
+.automation-health-severity[data-severity="INFO"] {
+  color: #555;
+}
+
+.automation-health-freshness {
+  font-size: 11px;
+  color: #666;
+}
+
+.automation-health-freshness[data-freshness="STALE"],
+.automation-health-freshness[data-freshness="UNKNOWN"] {
+  color: #946200;
+  font-weight: 600;
+}
+
+@media (max-width: 1000px) {
+  .automation-health-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 620px) {
+  .automation-health-panel {
+    padding: 16px;
+  }
+
+  .automation-health-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .automation-health-filters {
+    flex-direction: column;
+  }
+
+  .automation-health-filters input {
+    flex: none;
+    width: 100%;
+    max-width: none;
+  }
+
+  .automation-health-filters select,
+  .automation-health-refresh {
+    width: 100%;
+  }
+}

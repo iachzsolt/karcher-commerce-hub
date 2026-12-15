@@ -1,4 +1,4 @@
-﻿import {
+import {
   and,
   desc,
   eq,
@@ -748,6 +748,8 @@ export type StaleZeroStockRecoveryDeps = {
   runId?: string | null
   /** Lookup of the import run of `runId`; defaults to findInventoryImportRunIdForRun. */
   findImportRunId?: typeof findInventoryImportRunIdForRun
+  /** Resolves the latest validated import of the frozen source snapshot. */
+  resolveValidatedImport?: () => Promise<string>
   assertExecutionOwned: () => Promise<void>
   /** Cheap synchronous safety assertions that must hold before any local write. */
   preflight?: () => void | Promise<void>
@@ -793,7 +795,7 @@ export async function runStaleZeroStockRecovery(
   try {
     await deps.preflight?.()
     let importRunId = deps.importRunId ?? null
-    if (deps.runId !== undefined && deps.runId !== null) {
+    if (!deps.resolveValidatedImport && deps.runId !== undefined && deps.runId !== null) {
       importRunId = await (deps.findImportRunId ?? findInventoryImportRunIdForRun)(deps.database, deps.connectionId, deps.runId)
         .catch(() => null)
       if (!importRunId) return { kind: 'PRE_DISPATCH_FAILURE', code: 'IMPORT_RUN_UNRESOLVED', recoveredIntentId: null }
@@ -801,6 +803,19 @@ export async function runStaleZeroStockRecovery(
     await deps.assertExecutionOwned()
     const target: PublicationTarget = { accountId: deps.scope.accountId, listingId: input.listingId, offerId: input.offerId }
     const run = await withPublicationLease<StaleZeroStockRecoveryOutcome>(deps.leases, target, async (_assertOwned, lease) => {
+      await deps.assertExecutionOwned()
+      if (deps.resolveValidatedImport) {
+        importRunId = await deps.resolveValidatedImport()
+        if (!importRunId) {
+          return {
+            kind: 'PRE_DISPATCH_FAILURE',
+            code: 'IMPORT_RUN_UNRESOLVED',
+            recoveredIntentId: null,
+          }
+        }
+        await deps.assertExecutionOwned()
+        await _assertOwned()
+      }
       const recovered = await recoverStaleAutoPauseForZeroStockBound(
         deps.database, input.listingId, input.snapshot, deps.scope, lease,
         { connectionId: deps.connectionId, sku: input.sku, importRunId })
@@ -880,6 +895,7 @@ export async function readZeroStockRecoverySnapshot(
 }
 
 export type AllegroInventoryAdapter = {
+  assertSourceSafe?: (listingId: string) => Promise<void>
   reconcileOwnership?: (listingId: string) => Promise<{ cleared: boolean }>
   /**
    * Optional. Recovers a stale zero-stock auto-pause (ACTIVE listing flagged
@@ -1626,6 +1642,15 @@ export async function syncAllegroInventoryRows(
         const readBack = await adapter.pushStatus(row.listingId)
 
         settleMutation(readBack)
+        if (
+          adapter.assertSourceSafe &&
+          !readBack.ok &&
+          readBack.status !== 202 &&
+          typeof readBack.details?.reason === 'string' &&
+          /^(INVENTORY_SOURCE_|INVENTORY_DISPATCH_)/.test(readBack.details.reason)
+        ) {
+          throw new Error(readBack.details.reason)
+        }
 
         if (readBack.status === 429) break rowLoop
 
@@ -1854,6 +1879,17 @@ export async function syncAllegroInventoryRows(
         }
 
         if (outcome.kind === 'PRE_DISPATCH_FAILURE') {
+          if (
+            adapter.assertSourceSafe &&
+            /^(INVENTORY_SOURCE_|INVENTORY_DISPATCH_)/.test(outcome.code)
+          ) {
+            settleMutation({
+              ok: false,
+              status: 0,
+              details: { mutationDispatched: false },
+            })
+            throw new Error(outcome.code)
+          }
           skipStale('STALE_AUTO_PAUSE_RECOVERY_FAILED', outcome.code, {
             recoveredIntentId: outcome.recoveredIntentId,
             // A committed recovery leaves a PENDING_AUTOMATIC END intent that the next run settles.
@@ -1905,6 +1941,19 @@ export async function syncAllegroInventoryRows(
        * this decision was based on). A pending automatic END keeps its
        * intent id, so evidence of an earlier command stays bound to it.
        */
+      if (!staleEnd) {
+        try {
+          await adapter.assertSourceSafe?.(row.listingId)
+        } catch (error) {
+          settleMutation({
+            ok: false,
+            status: 0,
+            details: { mutationDispatched: false },
+          })
+          throw error
+        }
+      }
+
       const endIntentId = staleEnd
         ? staleEnd.intentId
         : await beginAutomaticEndIntent(database, row.listingId, {
@@ -1954,6 +2003,15 @@ export async function syncAllegroInventoryRows(
       })
 
       settleMutation(push)
+      if (
+        adapter.assertSourceSafe &&
+        !push.ok &&
+        push.status !== 202 &&
+        typeof push.details?.reason === 'string' &&
+        /^(INVENTORY_SOURCE_|INVENTORY_DISPATCH_)/.test(push.details.reason)
+      ) {
+        throw new Error(push.details.reason)
+      }
 
       /*
        * A 429 is a slice stop, not a listing failure: the attempt
@@ -2124,6 +2182,15 @@ export async function syncAllegroInventoryRows(
       })
 
       settleMutation(push)
+      if (
+        adapter.assertSourceSafe &&
+        !push.ok &&
+        push.status !== 202 &&
+        typeof push.details?.reason === 'string' &&
+        /^(INVENTORY_SOURCE_|INVENTORY_DISPATCH_)/.test(push.details.reason)
+      ) {
+        throw new Error(push.details.reason)
+      }
 
       if (push.status === 429) {
         attempted -= 1
@@ -2270,6 +2337,17 @@ export async function syncAllegroInventoryRows(
 
       // Durable AUTOMATIC ACTIVATE intent (CAS); auto-pause stays until the
       // existing ownership reconciliation releases it.
+      try {
+        await adapter.assertSourceSafe?.(row.listingId)
+      } catch (error) {
+        settleMutation({
+          ok: false,
+          status: 0,
+          details: { mutationDispatched: false },
+        })
+        throw error
+      }
+
       const activateIntentId = await beginAutomaticActivateIntent(database, row.listingId, {
         desiredPublicationStatus: row.desiredPublicationStatus,
         publicationIntentId: row.publicationIntentId ?? null,
@@ -2316,6 +2394,15 @@ export async function syncAllegroInventoryRows(
       })
 
       settleMutation(push)
+      if (
+        adapter.assertSourceSafe &&
+        !push.ok &&
+        push.status !== 202 &&
+        typeof push.details?.reason === 'string' &&
+        /^(INVENTORY_SOURCE_|INVENTORY_DISPATCH_)/.test(push.details.reason)
+      ) {
+        throw new Error(push.details.reason)
+      }
 
       if (push.status === 429) {
         attempted -= 1

@@ -9,6 +9,7 @@ import {
   API_BASE_URL,
   setApiBearerToken,
 } from '../config/api'
+import { AuthContext, type CommerceHubUser } from '../context/AuthContext'
 import './AuthGate.css'
 
 type GoogleCredentialResponse = {
@@ -44,10 +45,7 @@ declare global {
   }
 }
 
-type CommerceHubUser = {
-  email: string
-  role: 'VIEWER' | 'ADMIN'
-}
+
 
 type SessionResponse = {
   status?: string
@@ -320,7 +318,7 @@ export default function AuthGate({
   }
 
   return (
-    <>
+    <AuthContext.Provider value={user}>
       <div className="auth-session-bar">
         <span>
           {user.email} ·{' '}
@@ -340,6 +338,6 @@ export default function AuthGate({
         </button>
       </div>
       {children}
-    </>
+    </AuthContext.Provider>
   )
 }

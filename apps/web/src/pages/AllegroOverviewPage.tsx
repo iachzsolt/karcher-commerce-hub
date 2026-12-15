@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { API_BASE_URL } from '../config/api'
+import AllegroAutomationHealthPanel from '../components/AllegroAutomationHealthPanel'
+import { useCommerceHubUser } from '../context/AuthContext'
 
 type RangeMode = 'week' | 'month' | 'year' | 'custom'
 type ChartMode = 'revenue' | 'orders'
@@ -535,6 +537,7 @@ function SalesChart({
 }
 
 function AllegroOverviewPage() {
+  const user = useCommerceHubUser()
   const currentDate = useMemo(getCurrentDateValue, [])
   const [rangeMode, setRangeMode] = useState<RangeMode>('month')
   const [week, setWeek] = useState(getIsoWeekValue)
@@ -937,6 +940,8 @@ function AllegroOverviewPage() {
           <MetricCard label="Aktiválás alatt" value={summary ? String(summary.offers.activating) : '—'} detail="Feldolgozás alatt az Allegrón" />
         </div>
       </section>
+
+      {user?.role === 'ADMIN' && <AllegroAutomationHealthPanel />}
 
       <section className="allegro-overview-section allegro-overview-section-campaign">
         <div className="allegro-overview-section-heading allegro-campaign-performance-heading">

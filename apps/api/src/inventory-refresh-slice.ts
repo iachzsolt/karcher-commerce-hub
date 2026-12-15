@@ -345,6 +345,8 @@ export type InventoryRefreshCursor = {
   version: 1
   runId: string
   connectionId: string
+  /** Original successful source snapshot; absent on legacy cursors. */
+  sourceSnapshotId?: string
   phase: InventoryRefreshPhase
   planIndex: number
   plans: InventoryCursorPlan[]
@@ -555,6 +557,10 @@ export function parseInventoryRefreshCursor(
     version: 1,
     runId: record.runId,
     connectionId: record.connectionId,
+    ...(typeof record.sourceSnapshotId === 'string' &&
+    record.sourceSnapshotId.trim().length > 0
+      ? { sourceSnapshotId: record.sourceSnapshotId }
+      : {}),
     phase: record.phase,
     planIndex,
     plans,

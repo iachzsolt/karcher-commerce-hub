@@ -419,8 +419,8 @@ describe('confirm switch COMMERCE_HUB_PUBLICATION_RECOVERY_CONFIRM_ENABLED', () 
   })
 })
 
-describe('READ COMMITTED is scoped to recovery; the shared client is unchanged', () => {
-  it('recovery route uses its own client; createDatabase passes no isolationLevel and nothing else imports the recovery client', () => {
+describe('READ COMMITTED is scoped to recovery and fenced inventory persistence; the shared client is unchanged', () => {
+  it('dedicated clients are restricted to recovery and fenced inventory persistence', () => {
     const route = read('allegro-auth.ts')
     const start = route.indexOf("allegroAuth.post('/publication-command-recovery'")
     const recoveryRoute = route.slice(start, route.indexOf('\n// Admin-only, explicit-target campaign membership reconciliation', start))
@@ -431,8 +431,30 @@ describe('READ COMMITTED is scoped to recovery; the shared client is unchanged',
     assert.doesNotMatch(client, /isolationLevel/)
     assert.match(client, /neon\(databaseUrl\)/)
     for (const name of readdirSync(new URL('../src/', import.meta.url))) {
-      if (name.endsWith('.ts') && name !== 'allegro-auth.ts' && name !== 'recovery-database.ts') assert.doesNotMatch(read(name), /recovery-database/, name)
+      if (name.endsWith('.ts') && name !== 'allegro-auth.ts' && name !== 'recovery-database.ts' && name !== 'data-connections.ts') assert.doesNotMatch(read(name), /recovery-database/, name)
     }
+    // Inventory refresh persistence uses a separate READ COMMITTED client.
+    const connections = read('data-connections.ts')
+    assert.match(connections, /const inventoryPersistenceDb = databaseUrl\s*\?\s*createRecoveryDatabase\(databaseUrl\)/)
+    assert.equal(
+      [...connections.matchAll(/\bcreateRecoveryDatabase\(/g)].length,
+      1,
+    )
+    assert.match(connections, /return inventoryPersistenceDb/)
+    assert.equal(
+      [...connections.matchAll(/\binventoryPersistenceDb\b/g)].length,
+      3,
+    )
+    assert.equal(
+      [...connections.matchAll(/persistInventoryRefreshState\(\s*requireInventoryPersistenceDatabase\(\)/g)].length,
+      3,
+    )
+    // Three persistence calls plus the accessor declaration.
+    assert.equal(
+      [...connections.matchAll(/\brequireInventoryPersistenceDatabase\(/g)].length,
+      4,
+    )
+
     // the 8 existing batch call sites build their client with the shared createDatabase
     for (const name of ['arukereso.ts', 'index.ts']) assert.match(read(name), /createDatabase\(databaseUrl\)/)
   })

@@ -187,6 +187,7 @@ export async function executePublicationOperation(target: PublicationTarget, ada
     /** The durable publication intent a NEW command is created for. */
     publicationIntentId?: string | null
     remediation?: boolean
+    beforeNewDispatch?: () => Promise<string | null>
     attempts?: number
     now?: Date
     /**
@@ -321,6 +322,12 @@ export async function executePublicationOperation(target: PublicationTarget, ada
       await assertOwned()
       const changed = await check()
       if (changed) return skip(changed)
+      if (options.beforeNewDispatch) {
+        const sourceReason = await options.beforeNewDispatch()
+        await assertOwned()
+        if (sourceReason) return skip(sourceReason)
+      }
+
       const commandId = randomUUID()
       const intentId = options.publicationIntentId ?? null
       activeCommand = { commandId, action, status: 'ATTEMPTED', intentId }
@@ -334,6 +341,22 @@ export async function executePublicationOperation(target: PublicationTarget, ada
         await audit({ action, status: 'CANCELLED_BEFORE_SEND', commandId, intentId, reason: changedBeforeSend })
         return skip(changedBeforeSend)
       }
+      if (options.beforeNewDispatch) {
+        const sourceReasonBeforeSend = await options.beforeNewDispatch()
+        await assertOwned()
+
+        if (sourceReasonBeforeSend) {
+          await audit({
+            action,
+            status: 'CANCELLED_BEFORE_SEND',
+            commandId,
+            intentId,
+            reason: sourceReasonBeforeSend,
+          })
+          return skip(sourceReasonBeforeSend)
+        }
+      }
+
       let sent: { accepted: boolean; reason?: string }
       try {
         dispatchMayHaveStarted = true

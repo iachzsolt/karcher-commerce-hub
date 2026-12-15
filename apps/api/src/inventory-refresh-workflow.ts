@@ -1,4 +1,4 @@
-﻿import {
+import {
   buildInventoryAutomationDiagnostics,
   formatInventoryAutomationFailure,
 } from './inventory-automation-diagnostics.js'
@@ -110,6 +110,9 @@ export async function executeInventoryRefreshSlice(input: {
   assertOwned: () => Promise<void>
   persist: (state: InventoryRefreshState) => Promise<void>
   advance: (cursor: InventoryRefreshCursor) => Promise<InventoryRefreshSliceRunResult>
+  validateSource?: (cursor: InventoryRefreshCursor) => Promise<
+    { ok: true } | { ok: false; reason: string }
+  >
   now?: () => Date
 }) {
   const clock = input.now ?? (() => new Date())
@@ -120,6 +123,37 @@ export async function executeInventoryRefreshSlice(input: {
     stopReason: null,
     mutationAttempts: 0,
     rateLimited: false,
+  }
+
+  await input.assertOwned()
+
+  if (input.validateSource) {
+    const source = await input.validateSource(input.cursor)
+
+    await input.assertOwned()
+
+    if (!source.ok) {
+      state.status = 'FAILED'
+      state.error = `Inventory source safety: ${source.reason}`
+      state.finishedAt = clock()
+
+      // Terminal persistence must not enter the resumable slice catch.
+      // Propagate persistence failures without a RUNNING write.
+      await input.persist({ ...state })
+
+      return {
+        runId: input.runId,
+        triggerType: input.trigger,
+        ...state,
+        advance: {
+          done: true,
+          nextAdvanceAt: null,
+          stopReason: null,
+          mutationAttempts: 0,
+          rateLimited: false,
+        },
+      }
+    }
   }
 
   try {
@@ -171,11 +205,13 @@ export async function executeInventoryRefreshSlice(input: {
      */
     state.status = 'RUNNING'
     state.finishedAt = null
+    await input.assertOwned()
     await input.persist({ ...state })
     throw error
   }
 
   state.finishedAt = state.status === 'RUNNING' ? null : clock()
+  await input.assertOwned()
   await input.persist({ ...state })
 
   return {

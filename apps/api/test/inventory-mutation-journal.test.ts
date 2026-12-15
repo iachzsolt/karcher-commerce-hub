@@ -610,3 +610,132 @@ void describe('journal persistence', () => {
     )
   })
 })
+
+void describe('inventory source dispatch safety', () => {
+  void it('blocks stale source before creating a command', async () => {
+    const h = harness({ observed: 0 })
+
+    h.ports.beforeNewDispatch = async () =>
+      'INVENTORY_SOURCE_IMPORT_STALE'
+
+    const outcome = await executeStockMutation(input(), h.ports)
+
+    assert.equal(outcome.status, 'SKIPPED')
+    assert.equal(outcome.reason, 'INVENTORY_SOURCE_IMPORT_STALE')
+    assert.equal(h.newIds.length, 0)
+    assert.equal(h.journal.length, 0)
+    assert.equal(h.dispatched.length, 0)
+    assert.equal(h.order.includes('onDispatch'), false)
+  })
+
+  void it('cancels a new command when snapshot changes before PUT', async () => {
+    const h = harness({ observed: 0 })
+    let checks = 0
+
+    h.ports.beforeNewDispatch = async () => {
+      checks += 1
+      return checks === 1
+        ? null
+        : 'INVENTORY_SOURCE_SNAPSHOT_CHANGED'
+    }
+
+    const outcome = await executeStockMutation(input(), h.ports)
+
+    assert.equal(checks, 2)
+    assert.equal(outcome.status, 'SKIPPED')
+    assert.equal(outcome.reason, 'INVENTORY_SOURCE_SNAPSHOT_CHANGED')
+    assert.equal(h.dispatched.length, 0)
+    assert.equal(h.order.includes('onDispatch'), false)
+
+    assert.deepEqual(
+      h.journal.map(event => event.status),
+      ['ATTEMPTED', 'CANCELLED_BEFORE_SEND'],
+    )
+
+    assert.equal(
+      h.journal[0].commandId,
+      h.journal[1].commandId,
+    )
+  })
+
+  void it('allows exactly one PUT when both source checks pass', async () => {
+    const h = harness({ observed: 0, task: 'SUCCESS' })
+    let checks = 0
+
+    h.ports.beforeNewDispatch = async () => {
+      checks += 1
+      return null
+    }
+
+    const outcome = await executeStockMutation(input(), h.ports)
+
+    assert.equal(checks, 2)
+    assert.equal(outcome.status, 'UPDATED')
+    assert.deepEqual(h.dispatched, ['cmd-1'])
+    assert.deepEqual(
+      h.journal.map(event => event.status),
+      ['ATTEMPTED', 'PENDING', 'SUCCESS'],
+    )
+  })
+
+  void it('preserves pending command reconciliation without new dispatch', async () => {
+    const h = harness({
+      latest: command({ status: 'PENDING' }),
+      task: 'PENDING',
+    })
+
+    let checks = 0
+
+    h.ports.beforeNewDispatch = async () => {
+      checks += 1
+      return 'INVENTORY_SOURCE_IMPORT_STALE'
+    }
+
+    const outcome = await executeStockMutation(input(), h.ports)
+
+    assert.equal(outcome.status, 'PENDING')
+    assert.equal(outcome.commandId, 'cmd-prior')
+    assert.equal(checks, 0)
+    assert.equal(h.newIds.length, 0)
+    assert.equal(h.dispatched.length, 0)
+  })
+
+  void it('blocks retransmission of an absent prior command on stale source', async () => {
+    const h = harness({
+      latest: command({ status: 'ATTEMPTED' }),
+      observed: 0,
+      task: 'ABSENT',
+    })
+
+    h.ports.beforeNewDispatch = async () =>
+      'INVENTORY_SOURCE_IMPORT_STALE'
+
+    const outcome = await executeStockMutation(input(), h.ports)
+
+    assert.equal(outcome.status, 'SKIPPED')
+    assert.equal(outcome.reason, 'INVENTORY_SOURCE_IMPORT_STALE')
+    assert.equal(outcome.commandId, 'cmd-prior')
+    assert.equal(h.newIds.length, 0)
+    assert.equal(h.dispatched.length, 0)
+    assert.equal(h.order.includes('onDispatch'), false)
+    assert.equal(h.journal.length, 0,
+      'The original unresolved journal must remain unchanged')
+  })
+
+  void it('never sends PUT when source validation throws', async () => {
+    const h = harness({ observed: 0 })
+
+    h.ports.beforeNewDispatch = async () => {
+      throw new Error('Source evidence unavailable')
+    }
+
+    await assert.rejects(
+      () => executeStockMutation(input(), h.ports),
+      /Source evidence unavailable/,
+    )
+
+    assert.equal(h.newIds.length, 0)
+    assert.equal(h.journal.length, 0)
+    assert.equal(h.dispatched.length, 0)
+  })
+})

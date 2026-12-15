@@ -1,4 +1,9 @@
-﻿import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { validateInventoryRefreshSource } from './inventory-refresh-source-store.js'
+import {
+  createInventoryDispatchGuard,
+  requiresInventoryDispatchGuard,
+} from './inventory-refresh-dispatch-safety.js'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { reconcileAllegroObservation, type AllegroObservedOffer } from './allegro-remote-observation.js'
@@ -10,6 +15,8 @@ import { executePublicationOperation, mapPublicationResultToPushStatus, withPubl
 import { createPublicationLeaseStore, readPublicationSnapshot, recordPublicationAudit, recordPublicationCommandAuditFenced, latestPublicationCommand, persistPublicationObservation, publicationCommandAttemptedAt } from './allegro-publication-store.js'
 import { lookupPublicationTask, publicationCommandDiagnostic, type PublicationTaskLookup } from './allegro-publication-task.js'
 import { getCommerceHubUser } from './access-auth.js'
+import { loadAutomationHealth } from './allegro-automation-health-store.js'
+import { resolveAutomationHealth } from './allegro-automation-health-route.js'
 import { reconcileCampaignMemberships, ValidationError } from './campaign-reconciliation-recovery.js'
 import { createRecoveryReadAdapters } from './publication-command-recovery-adapters.js'
 import { isRecoveryConfirmEnabled, parseRecoveryRouteBody, runRecoveryRoute } from './publication-command-recovery-route.js'
@@ -596,6 +603,72 @@ export async function restoreAllegroSession() {
 }
 
 
+// E2.6: administrator-only, cached automation health diagnostics.
+// No Allegro requests, token refresh, leases or database writes.
+allegroAuth.get('/automation-health', async (context) => {
+  context.header('Cache-Control', 'no-store')
+
+  const user = getCommerceHubUser(context)
+
+  if (user?.role !== 'ADMIN') {
+    return context.json({
+      status: 'error',
+      message: 'Administrator permission is required.',
+    }, 403)
+  }
+
+  const databaseUrl = process.env.DATABASE_URL
+
+  if (!databaseUrl) {
+    return context.json({
+      status: 'error',
+      message: 'Database configuration is missing.',
+    }, 503)
+  }
+
+  try {
+    assertAllegroEnvironmentConfiguration()
+
+    const environment = getAllegroEnvironment()
+    const database = createDatabase(databaseUrl)
+
+    const result = await resolveAutomationHealth({
+      findActiveAccounts: async () => database
+        .select({
+          id: platformAccounts.id,
+        })
+        .from(platformAccounts)
+        .innerJoin(
+          platforms,
+          eq(platformAccounts.platformId, platforms.id),
+        )
+        .where(and(
+          eq(platforms.code, 'ALLEGRO'),
+          eq(platformAccounts.environment, environment),
+          eq(platformAccounts.active, true),
+        ))
+        .limit(2),
+
+      loadSnapshot: accountId =>
+        loadAutomationHealth(database, {
+          accountId,
+          environment,
+        }),
+    })
+
+    return context.json(result.body, result.httpStatus)
+
+  } catch {
+    // Do not expose SQL, credentials or upstream configuration.
+    console.error('Automation health snapshot failed')
+
+    return context.json({
+      status: 'error',
+      message: 'Automation health snapshot could not be loaded.',
+    }, 503)
+  }
+})
+
 allegroAuth.get('/inventory-sync-settings', async (context) => {
   const databaseUrl =
     process.env.DATABASE_URL
@@ -1083,6 +1156,7 @@ allegroAuth.post('/inventory-sync', async (context) => {
           executionMode?: 'LEGACY' | 'SLICED'
           /** Optional execution identity for the durable stock journal. */
           runId?: string
+          sourceSnapshotId?: string
         }
       | null
 
@@ -1271,6 +1345,49 @@ allegroAuth.post('/inventory-sync', async (context) => {
     if (body.executionLease) await assertInventoryExecutionLease(db, body.connectionId!, body.executionLease)
   }
   await tracePhase('inventory-sync.execution-lease-check', syncDiagnostics, assertExecutionOwned)
+
+  const requiresInventorySourceGuard =
+    requiresInventoryDispatchGuard(body)
+
+  if (requiresInventorySourceGuard) {
+    if (
+      body.executionMode !== 'SLICED' ||
+      !body.connectionId ||
+      !body.runId ||
+      !body.sourceSnapshotId ||
+      !body.executionLease ||
+      requestedIds.size === 0
+    ) {
+      return context.json({
+        status: 'error',
+        reason: 'INVENTORY_DISPATCH_SCOPE_INCOMPLETE',
+        mutationDispatched: false,
+      }, 409)
+    }
+
+    for (const row of rowsToApply) {
+      const reason = await createInventoryDispatchGuard(db, {
+        connectionId: body.connectionId,
+        runId: body.runId,
+        sourceSnapshotId: body.sourceSnapshotId,
+        executionLease: body.executionLease,
+        accountId: currentSession.platformAccountId,
+        listingId: row.listingId,
+      })()
+
+      if (reason) {
+        return context.json({
+          status: 'error',
+          reason,
+          listingId: row.listingId,
+          mutationDispatched: false,
+        }, 409)
+      }
+    }
+
+    await assertExecutionOwned()
+  }
+
   const applied =
     await tracePhase(
       'inventory-sync.desired-stock-prepare',
@@ -1493,12 +1610,14 @@ allegroAuth.post('/inventory-sync', async (context) => {
           | {
               status?: string
               message?: string
+              reason?: string
               retryAfterMs?: number
               commandId?: string
               /* Slice budget proof: false means no remote PUT was sent. */
               mutationDispatched?: boolean
             }
           | null
+
 
       return {
         ok: response.ok,
@@ -1522,6 +1641,36 @@ allegroAuth.post('/inventory-sync', async (context) => {
       db,
       rows,
       {
+        ...(requiresInventorySourceGuard ? {
+          assertSourceSafe: async (listingId: string) => {
+            if (!currentSession) {
+              throw new Error('INVENTORY_DISPATCH_SESSION_MISSING')
+            }
+
+            if (
+              body.executionMode !== 'SLICED' ||
+              !body.connectionId ||
+              !body.runId ||
+              !body.sourceSnapshotId ||
+              !body.executionLease
+            ) {
+              throw new Error('INVENTORY_DISPATCH_SCOPE_INCOMPLETE')
+            }
+
+            const reason = await createInventoryDispatchGuard(db, {
+              connectionId: body.connectionId,
+              runId: body.runId,
+              sourceSnapshotId: body.sourceSnapshotId,
+              executionLease: body.executionLease,
+              accountId: currentSession.platformAccountId,
+              listingId,
+            })()
+
+            if (reason) throw new Error(reason)
+
+            await assertExecutionOwned()
+          },
+        } : {}),
         reconcileOwnership: async listingId => {
           await assertExecutionOwned()
           const response = await tracePhase(
@@ -1564,6 +1713,9 @@ allegroAuth.post('/inventory-sync', async (context) => {
                 ...(body.runId
                   ? { runId: body.runId }
                   : {}),
+                ...(body.sourceSnapshotId
+                  ? { sourceSnapshotId: body.sourceSnapshotId }
+                  : {}),
                 ...(typeof body.batchIndex ===
                 'number'
                   ? {
@@ -1581,6 +1733,13 @@ allegroAuth.post('/inventory-sync', async (context) => {
             return postAllegro(
               '/push-status/' +
                 encodeURIComponent(listingId),
+              {
+                executionMode: body.executionMode,
+                connectionId: body.connectionId,
+                executionLease: body.executionLease,
+                runId: body.runId,
+                sourceSnapshotId: body.sourceSnapshotId,
+              },
             )
           },
 
@@ -1598,9 +1757,92 @@ allegroAuth.post('/inventory-sync', async (context) => {
               scope: input.scope,
               connectionId: body.connectionId!,
               runId: body.runId ?? null,
-              assertExecutionOwned,
+              ...(requiresInventorySourceGuard ? {
+                resolveValidatedImport: async () => {
+                  if (!body.connectionId || !body.sourceSnapshotId) {
+                    throw new Error('INVENTORY_DISPATCH_SCOPE_INCOMPLETE')
+                  }
+
+                  const source = await validateInventoryRefreshSource(
+                    db,
+                    body.connectionId,
+                    body.sourceSnapshotId,
+                  )
+
+                  if (!source.ok) {
+                    throw new Error(`INVENTORY_SOURCE_${source.reason}`)
+                  }
+
+                  return source.importId
+                },
+              } : {}),
+              assertExecutionOwned: async () => {
+                await assertExecutionOwned()
+
+                if (!requiresInventorySourceGuard) return
+
+                if (
+                  body.executionMode !== 'SLICED' ||
+                  !body.connectionId ||
+                  !body.runId ||
+                  !body.sourceSnapshotId ||
+                  !body.executionLease
+                ) {
+                  throw new Error('INVENTORY_DISPATCH_SCOPE_INCOMPLETE')
+                }
+
+                const reason = await createInventoryDispatchGuard(db, {
+                  connectionId: body.connectionId,
+                  runId: body.runId,
+                  sourceSnapshotId: body.sourceSnapshotId,
+                  executionLease: body.executionLease,
+                  accountId: input.scope.accountId,
+                  listingId: input.listingId,
+                })()
+
+                if (reason) throw new Error(reason)
+
+                await assertExecutionOwned()
+              },
               preflight: () => { assertAllegroWriteSafety() },
-              execute: (publicationTarget, lease) => executeAllegroPublicationTarget(publicationTarget, undefined, { lease }),
+              execute: (publicationTarget, lease) => {
+                const requiresSourceGuard =
+                  requiresInventoryDispatchGuard(body)
+
+                const beforeNewDispatch = requiresSourceGuard
+                  ? async (): Promise<string | null> => {
+                      if (
+                        body.executionMode !== 'SLICED' ||
+                        !body.connectionId ||
+                        !body.runId ||
+                        !body.sourceSnapshotId ||
+                        !body.executionLease
+                      ) {
+                        return 'INVENTORY_DISPATCH_SCOPE_INCOMPLETE'
+                      }
+
+                      return createInventoryDispatchGuard(db, {
+                        connectionId: body.connectionId,
+                        runId: body.runId,
+                        sourceSnapshotId: body.sourceSnapshotId,
+                        executionLease: body.executionLease,
+                        accountId: publicationTarget.accountId,
+                        listingId: publicationTarget.listingId,
+                      })()
+                    }
+                  : undefined
+
+                return executeAllegroPublicationTarget(
+                  publicationTarget,
+                  undefined,
+                  {
+                    lease,
+                    ...(beforeNewDispatch
+                      ? { beforeNewDispatch }
+                      : {}),
+                  },
+                )
+              },
             },
             input,
           ),
@@ -8949,6 +9191,7 @@ allegroAuth.post('/push-stock/:listingId', async (context) => {
           connectionId?: string
           executionLease?: InventoryExecutionLease
           runId?: string
+          sourceSnapshotId?: string
           batchIndex?: number
           executionMode?: string
         }
@@ -8974,6 +9217,32 @@ allegroAuth.post('/push-stock/:listingId', async (context) => {
   }
 
   const executionMode = resolveStockExecutionMode(body?.executionMode)
+
+  const requiresSourceGuard =
+    requiresInventoryDispatchGuard(body ?? {})
+
+  const beforeNewDispatch = requiresSourceGuard
+    ? async (): Promise<string | null> => {
+        if (
+          executionMode !== 'SLICED' ||
+          !body?.connectionId ||
+          !body.runId ||
+          !body.sourceSnapshotId ||
+          !body.executionLease
+        ) {
+          return 'INVENTORY_DISPATCH_SCOPE_INCOMPLETE'
+        }
+
+        return createInventoryDispatchGuard(db, {
+          connectionId: body.connectionId,
+          runId: body.runId,
+          sourceSnapshotId: body.sourceSnapshotId,
+          executionLease: body.executionLease,
+          accountId: stockTarget.accountId,
+          listingId,
+        })()
+      }
+    : undefined
 
   /*
    * The execution lease is re-asserted inside this handler:
@@ -9162,6 +9431,7 @@ allegroAuth.post('/push-stock/:listingId', async (context) => {
           return { kind: 'ACCEPTED' as const, httpStatus: commandResponse.status }
         },
         assertOwned: assertExecutionOwned,
+        ...(beforeNewDispatch ? { beforeNewDispatch } : {}),
         newCommandId: randomUUID,
         onDispatch: () => {
           mutationDispatched = true
@@ -9211,6 +9481,22 @@ allegroAuth.post('/push-stock/:listingId', async (context) => {
   }
 
   if (outcome.status === 'SKIPPED') {
+    if (
+      outcome.reason?.startsWith('INVENTORY_DISPATCH_') ||
+      outcome.reason?.startsWith('INVENTORY_SOURCE_')
+    ) {
+      return context.json(
+        responseBody({
+          status: 'error',
+          skipped: true,
+          reason: outcome.reason,
+          message: 'Inventory source safety blocked stock dispatch',
+          commandId: outcome.commandId ?? null,
+        }),
+        409,
+      )
+    }
+
     return context.json(
       responseBody({
         status: 'ok',
@@ -9317,7 +9603,10 @@ async function readAllegroPublication(offerId: string, accessToken: string) {
 /** Shared by the normal endpoint and an explicitly approved, exact-target one-time runner. */
 export async function executeAllegroPublicationTarget(target: PublicationTarget,
   remediation?: { confirm: boolean; expectedIntentVersion: string },
-  options?: { lease?: PublicationLease }): Promise<PublicationResult> {
+  options?: {
+    lease?: PublicationLease
+    beforeNewDispatch?: () => Promise<string | null>
+  }): Promise<PublicationResult> {
   const environment = assertAllegroWriteSafety()
   const session = currentSession!
   const apiUrl = process.env.ALLEGRO_API_URL
@@ -9387,6 +9676,9 @@ export async function executeAllegroPublicationTarget(target: PublicationTarget,
     intentVersion: remediation?.expectedIntentVersion ?? snapshot.intentVersion,
     publicationIntentId: snapshot.publicationIntentId ?? null,
     ...(options?.lease ? { lease: options.lease } : {}),
+    ...(options?.beforeNewDispatch
+      ? { beforeNewDispatch: options.beforeNewDispatch }
+      : {}),
   })
 }
 
@@ -9397,7 +9689,51 @@ allegroAuth.post('/push-status/:listingId', async (context) => {
   const row = await readPublicationSnapshot(createDatabase(process.env.DATABASE_URL), context.req.param('listingId'), currentSession.platformAccountId, environment)
   if (!row) return context.json({ status: 'error', message: 'Listing outside connected account scope' }, 404)
   if (!['ACTIVE', 'INACTIVE'].includes(row.desiredPublication ?? '')) return context.json({ status: 'error', message: 'Desired publication status must be ACTIVE or INACTIVE' }, 400)
-  const result = await executeAllegroPublicationTarget(row)
+  const body =
+    (await context.req.json().catch(() => null)) as
+      | {
+          executionMode?: string
+          connectionId?: string
+          runId?: string
+          sourceSnapshotId?: string
+          executionLease?: InventoryExecutionLease
+        }
+      | null
+
+  const requiresSourceGuard =
+    requiresInventoryDispatchGuard(body ?? {})
+
+  const beforeNewDispatch = requiresSourceGuard
+    ? async (): Promise<string | null> => {
+        if (
+          body?.executionMode !== 'SLICED' ||
+          !body.connectionId ||
+          !body.runId ||
+          !body.sourceSnapshotId ||
+          !body.executionLease
+        ) {
+          return 'INVENTORY_DISPATCH_SCOPE_INCOMPLETE'
+        }
+
+        return createInventoryDispatchGuard(
+          createDatabase(process.env.DATABASE_URL!),
+          {
+            connectionId: body.connectionId,
+            runId: body.runId,
+            sourceSnapshotId: body.sourceSnapshotId,
+            executionLease: body.executionLease,
+            accountId: row.accountId,
+            listingId: row.listingId,
+          },
+        )()
+      }
+    : undefined
+
+  const result = await executeAllegroPublicationTarget(
+    row,
+    undefined,
+    beforeNewDispatch ? { beforeNewDispatch } : undefined,
+  )
   const response = mapPublicationResultToPushStatus(result, { listingId: row.listingId, offerId: row.offerId, desiredPublication: row.desiredPublication })
   return context.json(response.body, response.httpStatus)
 })

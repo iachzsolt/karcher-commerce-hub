@@ -208,8 +208,9 @@ void describe('executeInventoryRefreshSlice: durable cursor guarantees', () => {
     )
 
     assert.equal(advanceCalls, 0)
-    assert.equal(persisted[0].automationDetailsJson, original.automationDetailsJson)
-    assert.equal(persisted[0].status, 'RUNNING')
+    assert.equal(persisted.length, 0)
+    assert.equal(original.status, 'RUNNING')
+    assert.equal(original.automationDetailsJson, serialized(makeCursor()))
   })
 
   void it('surfaces a persistence failure instead of reporting progress', async () => {
@@ -266,6 +267,97 @@ void describe('executeInventoryRefreshSlice: durable cursor guarantees', () => {
     assert.notEqual(result.finishedAt, null)
   })
 })
+
+void describe('inventory source safety: durable workflow guarantees', () => {
+  void it('finalizes FAILED without advancing an invalid source snapshot', async () => {
+    const cursor = makeCursor()
+    const original = runningState(cursor)
+    const persisted: InventoryRefreshState[] = []
+    let advanceCalls = 0
+
+    const result = await executeInventoryRefreshSlice({
+      trigger: 'SCHEDULED',
+      runId: RUN_ID,
+      cursor,
+      state: original,
+      assertOwned: async () => {},
+      validateSource: async () => ({
+        ok: false as const,
+        reason: 'SNAPSHOT_CHANGED',
+      }),
+      persist: async state => { persisted.push(state) },
+      advance: async next => {
+        advanceCalls += 1
+        return completeOneBatch(next, 0)
+      },
+    })
+
+    assert.equal(result.status, 'FAILED')
+    assert.equal(result.advance.done, true)
+    assert.equal(result.advance.mutationAttempts, 0)
+    assert.equal(advanceCalls, 0)
+    assert.equal(persisted.length, 1)
+    assert.equal(persisted[0].status, 'FAILED')
+    assert.equal(persisted[0].error, 'Inventory source safety: SNAPSHOT_CHANGED')
+    assert.notEqual(persisted[0].finishedAt, null)
+    assert.equal(persisted[0].automationDetailsJson, original.automationDetailsJson)
+    assert.equal(original.status, 'RUNNING')
+  })
+
+  void it('never retries terminal persistence as RUNNING', async () => {
+    const cursor = makeCursor()
+    const attemptedStates: string[] = []
+    const failure = new Error('Terminal persistence failed')
+
+    await assert.rejects(
+      executeInventoryRefreshSlice({
+        trigger: 'SCHEDULED',
+        runId: RUN_ID,
+        cursor,
+        state: runningState(cursor),
+        assertOwned: async () => {},
+        validateSource: async () => ({
+          ok: false as const,
+          reason: 'IMPORT_STALE',
+        }),
+        persist: async state => {
+          attemptedStates.push(state.status)
+          throw failure
+        },
+        advance: async () => assert.fail('Unexpected advance'),
+      }),
+      error => error === failure,
+    )
+
+    assert.deepEqual(attemptedStates, ['FAILED'])
+  })
+
+  void it('propagates transient source validation failure without writes', async () => {
+    const cursor = makeCursor()
+    const original = runningState(cursor)
+    const failure = new Error('Source database unavailable')
+    let persistCalls = 0
+
+    await assert.rejects(
+      executeInventoryRefreshSlice({
+        trigger: 'SCHEDULED',
+        runId: RUN_ID,
+        cursor,
+        state: original,
+        assertOwned: async () => {},
+        validateSource: async () => { throw failure },
+        persist: async () => { persistCalls += 1 },
+        advance: async () => assert.fail('Unexpected advance'),
+      }),
+      error => error === failure,
+    )
+
+    assert.equal(persistCalls, 0)
+    assert.equal(original.status, 'RUNNING')
+    assert.equal(original.automationDetailsJson, serialized(cursor))
+  })
+})
+
 
 void describe('scheduled resume: end-to-end with in-memory persistence', () => {
   void it('drives an untouched planIndex=0/batchIndex=0 run to COMPLETED in order', async () => {
