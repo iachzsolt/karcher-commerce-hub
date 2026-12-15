@@ -75,6 +75,7 @@ COMMERCE_HUB_CATALOG_SYNC_ENABLED=false
 COMMERCE_HUB_PRICE_SCHEDULES_ENABLED=false
 COMMERCE_HUB_CAMPAIGN_AUTOMATION_ENABLED=false
 COMMERCE_HUB_PUBLICATION_RECOVERY_CONFIRM_ENABLED=false
+COMMERCE_HUB_LEGACY_ADOPTION_CONFIRM_ENABLED=false
 COMMERCE_HUB_ARUKERESO_PRICING_SYNC_TOKEN=replace-with-random-secret
 ARUKERESO_PUBLIC_FEED_TOKEN=replace-with-url-safe-random-token
 ARUKERESO_AUTO_GENERATE_ENABLED=true
@@ -97,6 +98,13 @@ only (not `TRUE`, `1`, ` true`, `yes`), read per request; when off, confirm retu
 `RECOVERY_CONFIRM_DISABLED` before any session, evidence, lease or write. Dry run is unaffected.
 Enable it only for a pilot after the checklist in `docs/ALLEGRO_PUBLICATION_OPERATIONS.md`
 (stuck publication command recovery), and disable it again afterwards.
+
+`COMMERCE_HUB_LEGACY_ADOPTION_CONFIRM_ENABLED` (default off, exactly `true` enables, read per request) gates only the
+`confirm: true` mode of `POST /auth/allegro/legacy-ownership-adoption` (E2.5, admin only). Dry run (max 5 listings) is
+always available, performs only a GET of the offer and discloses the historical audit limitation. Confirm takes exactly 1
+listing, needs the reviewed `expectedDesiredVersion` and `expectedImportRunId` of a dry run plus
+`operatorAttestation: true` and `operatorAttestationReason` (non-empty, at most 500 characters); a missing attestation is
+refused before the session, lease or evidence. Enable it only for the confirm window and set it back to `false`.
 
 Multiple origins and email addresses are comma-separated. Email matching is
 case-insensitive. Production startup fails when the Google client ID is

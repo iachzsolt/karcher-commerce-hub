@@ -334,3 +334,47 @@ unchanged. Preflight, in order:
 
 Absence of unfenced rows is evidence, not proof, that old instances have ended: an old isolate that
 simply made no write during the window would look identical.
+
+## Legacy ownership adoption (E2.5)
+
+Problem: a row with `stock_auto_paused = true` and a NULL publication intent (paused by pre-0029 automation or an
+intent-unaware writer) whose offer is ACTIVE with stock target 0 cannot be handled by any automation path
+(`beginAutomaticEndIntent` needs `stock_auto_paused = false`; E2.2 needs an AUTOMATIC intent with ACTIVATE evidence).
+
+Tool: `POST /auth/allegro/legacy-ownership-adoption` (admin only, dry run by default, `legacy-ownership-adoption*.ts`).
+- Dry run: up to 5 explicit listings, GET only, writes nothing, returns the verdict, every failing predicate and the
+  binding (`expectedDesiredVersion`, `expectedImportRunId`) that confirm must echo.
+- Confirm: exactly 1 listing, only with `COMMERCE_HUB_LEGACY_ADOPTION_CONFIRM_ENABLED=true`, and only with
+  `operatorAttestation: true` plus a reason (<= 500 characters). The attestation means: the administrator reviewed the
+  listing and authorises its prospective return to automatic inventory management. It does not claim historical ownership,
+  does not prove the absence of manual intervention and is not a force; every predicate stays mandatory.
+- Write: one two-statement READ COMMITTED transaction under the publication lease (lease row, then desired row, then a
+  fresh-snapshot re-check of all predicates): `stock_auto_paused` true -> false, NULL intent -> a new AUTOMATIC intent, and
+  one `LEGACY_OWNERSHIP_ADOPTED` event (previous/new state, operator from the server auth context, attestation, offer,
+  account, environment, inventory connection, import run, source stock, remote observations, journal evidence,
+  protection checks, row versions). Nothing is dispatched; prices and locks are untouched.
+- Predicates include: legacy NULL intent, desired ACTIVE with stock 0, `updated_by = COMMERCE_HUB_INVENTORY`, no stock
+  lock, live GET ACTIVE (<= 120 s), persisted remote ACTIVE (<= 15 min), latest import equal to the reviewed run
+  (E2.2 freshness), no positive source stock, exactly one active INVENTORY connection (`MULTIPLE_INVENTORY_CONNECTIONS`
+  otherwise), no unresolved publication/stock/legacy-sync command, no manual-intent journal evidence, no unknown journal
+  source, no protecting campaign, no enabled unended price schedule (covering now or future), no duplicates.
+- Historical audit limitation: the accept, discard and ownership-takeover writers set a MANUAL intent without a journal
+  event, so the journal cannot prove that no manual decision ever existed. The attestation and `updated_by` are the only
+  mitigation.
+- The END that follows needs a separate approval (a normal inventory run). In the adoption phase (newest adoption event,
+  current intent AUTOMATIC and created after it, no task-confirmed ownership or manual-intent event since) the automatic END
+  is refused while a protecting campaign or an unended price schedule exists: in `beginAutomaticEndIntent` and, as
+  `ADOPTION_PROTECTION`, in the executor safety check (before the ATTEMPTED row and again right before the send; a refusal
+  writes PUBLICATION_CHECK/SKIPPED_SAFETY or CANCELLED_BEFORE_SEND, never a pending command). Other listings are unchanged.
+  Residual window: no lock spans the HTTP call, so a protection committed after the last check and before Allegro accepts
+  the command cannot be stopped; and `beginAutomaticEndIntent` evaluates its guard on the statement snapshot, so a
+  protection committed while it waits for the row lock is only caught by the executor check.
+- Rollback: `revertLegacyAdoption` (module function, no endpoint): lease, exact row version of the adoption, no later
+  publication/stock/ownership/intent event, unchanged mapping; writes a compensating update and
+  `LEGACY_OWNERSHIP_ADOPTION_REVERTED`; no force, no deletes. Any later desired-row write blocks it (fail closed).
+
+## E2.6 backlog
+
+- Journal events for the accept, discard and ownership-takeover MANUAL-intent writers.
+- A general promo/campaign policy for the automatic END path of every listing.
+- Review of ACTIVATE gating (campaign/promo) for automatic reactivation.

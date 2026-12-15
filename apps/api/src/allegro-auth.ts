@@ -13,6 +13,7 @@ import { getCommerceHubUser } from './access-auth.js'
 import { reconcileCampaignMemberships, ValidationError } from './campaign-reconciliation-recovery.js'
 import { createRecoveryReadAdapters } from './publication-command-recovery-adapters.js'
 import { isRecoveryConfirmEnabled, parseRecoveryRouteBody, runRecoveryRoute } from './publication-command-recovery-route.js'
+import { isLegacyAdoptionConfirmEnabled, parseLegacyAdoptionBody, runLegacyAdoptionRoute } from './legacy-ownership-adoption-route.js'
 import { createRecoveryDatabase } from './recovery-database.js'
 import { decryptSecret, encryptSecret } from './token-crypto.js'
 import { applyAllegroDesiredStock, resolveAllegroInventoryRows, runStaleZeroStockRecovery, syncAllegroInventoryRows } from './allegro-inventory-sync.js'
@@ -11372,4 +11373,43 @@ allegroAuth.post('/sync-selected', async (context) => {
 
     results,
   })
+})
+
+// Admin-only, explicit-target legacy ownership adoption (E2.5). Thin adapter: validation and orchestration live in
+// legacy-ownership-adoption-route.ts, decision and atomic guarded write in legacy-ownership-adoption.ts.
+// Dry-run by default. READ-ONLY towards Allegro (one GET adapter); dispatches nothing; never scheduled.
+allegroAuth.post('/legacy-ownership-adoption', async (context) => {
+  const user = getCommerceHubUser(context)
+  if (user?.role !== 'ADMIN') return context.json({ message: 'Administrator permission is required.' }, 403)
+  const parsed = parseLegacyAdoptionBody(await context.req.json().catch(() => null))
+  if (!parsed.ok) return context.json({ message: parsed.message }, 400)
+  const { items, confirm, attestationReason } = parsed.request
+  // Confirm switch (default off, exact 'true' only): refused before the session, evidence, leases or any write.
+  if (confirm && !isLegacyAdoptionConfirmEnabled()) {
+    return context.json({ status: 'refused', reason: 'LEGACY_ADOPTION_CONFIRM_DISABLED', message: 'Legacy ownership adoption confirm is disabled on this deployment.' }, 403)
+  }
+  assertAllegroEnvironmentConfiguration()
+  await restoreAllegroSession()
+  await refreshAllegroSessionIfNeeded()
+  if (!currentSession || currentSession.environment !== getAllegroEnvironment()) return context.json({ message: 'Matching Allegro account required' }, 409)
+  const session = currentSession
+  const apiUrl = process.env.ALLEGRO_API_URL
+  if (!process.env.DATABASE_URL || !apiUrl) return context.json({ message: 'Configuration missing' }, 503)
+  if (confirm) assertAllegroWriteSafety()
+  // Recovery-only client: READ COMMITTED pinned for the two-statement transaction (see recovery-database.ts).
+  const database = createRecoveryDatabase(process.env.DATABASE_URL)
+  const readers = createRecoveryReadAdapters({
+    apiUrl, accessToken: session.accessToken,
+    http: (url, init) => allegroFetch(url, init),
+  })
+  const result = await runLegacyAdoptionRoute({
+    database,
+    leases: createPublicationLeaseStore(database),
+    scope: { accountId: session.platformAccountId, environment: session.environment },
+    sessionAccountId: session.platformAccountId,
+    actor: user.email,
+    now: () => new Date(),
+    fetchOffer: readers.fetchOffer,
+  }, { items, confirm, ...(attestationReason ? { attestationReason } : {}) })
+  return context.json(result.body, result.status as 200)
 })

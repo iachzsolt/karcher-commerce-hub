@@ -448,6 +448,11 @@ function formatEventValue(event: AllegroHistoryEvent, value: string | null) {
     return 'Lezárva (csak távoli állapot)'
   }
 
+  if (event.eventType === 'LEGACY_OWNERSHIP_ADOPTED' || event.eventType === 'LEGACY_OWNERSHIP_ADOPTION_REVERTED') {
+    if (value === 'LEGACY_AUTO_PAUSED') return 'Régi szüneteltetés (tulajdonos nélkül)'
+    if (value === 'ADOPTED_AUTOMATIC_INTENT') return 'Átvéve (jövőbeli automatikus kezelés)'
+  }
+
   if (event.eventType === 'SYNC') {
     if (!value) return '—'
 
@@ -514,6 +519,10 @@ function getEventPresentation(event: AllegroHistoryEvent) {
       return event.newValue === 'RESOLVED_REMOTE_STATE_ONLY'
         ? { label: 'Állapot', title: 'Lezárva (csak távoli állapot alapján, nem Allegro-feladat)', tone: 'status' }
         : { label: 'Változás', title: 'Az ajánlat adata megváltozott', tone: 'default' }
+    case 'LEGACY_OWNERSHIP_ADOPTED':
+      return { label: 'Tulajdonjog', title: 'Régi szüneteltetés átvéve: a készletautomatika újra kezelheti (Allegro-művelet nem történt)', tone: 'status' }
+    case 'LEGACY_OWNERSHIP_ADOPTION_REVERTED':
+      return { label: 'Tulajdonjog', title: 'Az átvétel visszavonva (az eredeti állapot helyreállítva)', tone: 'status' }
     default:
       return { label: 'Változás', title: 'Az ajánlat adata megváltozott', tone: 'default' }
   }

@@ -22,6 +22,8 @@ export type PublicationSnapshot = PublicationTarget & {
   duplicateCount: number
   productActive: boolean
   campaignBlocked: boolean
+  /** E2.5: legacy-adoption phase AND a protecting campaign / unended price schedule exists (END only). */
+  adoptionProtected?: boolean
   freshManualIntent?: boolean
   legacyPublicationPending?: boolean
   /** Durable publication intent (0029); null for legacy rows. */
@@ -147,6 +149,8 @@ export function publicationSafetyReason(target: PublicationTarget, snapshot: Pub
   action: PublicationAction, version: string, strict: boolean) {
   if (!snapshot || snapshot.listingId !== target.listingId || snapshot.offerId !== target.offerId || snapshot.accountId !== target.accountId) return 'MAPPING_OR_SCOPE_CHANGED'
   if (snapshot.desiredPublication !== (action === 'END' ? 'INACTIVE' : 'ACTIVE') || snapshot.intentVersion !== version) return 'DESIRED_INTENT_CHANGED'
+  // Adoption-only, applies to the normal AND the remediation path; ordinary listings have adoptionProtected=false.
+  if (action === 'END' && snapshot.adoptionProtected) return 'ADOPTION_PROTECTION'
   if (strict && !snapshot.productActive) return 'PRODUCT_INACTIVE'
   if (strict && snapshot.duplicateCount !== 1) return 'DUPLICATE_SKU'
   if (strict && snapshot.campaignBlocked) return 'CAMPAIGN_OWNERSHIP'

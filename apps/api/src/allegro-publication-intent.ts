@@ -22,6 +22,7 @@ import { sql } from 'drizzle-orm'
 import type { createDatabase } from '@karcher-commerce-hub/database'
 import { PUBLICATION_TERMINAL_STATUSES_SQL, publicationLeaseName, resolvePublicationLease, type PublicationLease } from './allegro-publication-operation.js'
 import { listingHasProtectingCampaignSql } from './campaign-protection.js'
+import { adoptionProtectedSql } from './legacy-adoption-protection.js'
 
 type Database = ReturnType<typeof createDatabase>
 
@@ -123,6 +124,9 @@ export async function beginAutomaticEndIntent(
         and d.desired_publication_status::text is not distinct from ${expected.desiredPublicationStatus}
         and d.publication_intent_id is not distinct from ${expected.publicationIntentId}::uuid
         and d.desired_publication_status <> 'INACTIVE'
+        -- E2.5: a listing in the legacy-adoption phase is not ENDed while a protecting campaign or an unended price
+        -- schedule exists (no other listing is affected; see legacy-adoption-protection.ts).
+        and not ${sql.raw(adoptionProtectedSql('d', 'd.listing_id', 'clock_timestamp()'))}
       returning d.publication_intent_id::text as intent_id
     ),
     kept as (

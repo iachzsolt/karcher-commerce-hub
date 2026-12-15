@@ -3,6 +3,7 @@ import { allegroChangeEvents, createDatabase, listingDesiredStates, listingRemot
 import { PUBLICATION_LEASE_MS, resolvePublicationLease, type PublicationAudit, type PublicationLease, type PublicationCommand, type PublicationLeaseStore, type PublicationObservation, type PublicationSnapshot, type PublicationTarget } from './allegro-publication-operation.js'
 
 import { listingHasProtectingCampaignSql } from './campaign-protection.js'
+import { adoptionProtectedSql } from './legacy-adoption-protection.js'
 
 type Database = ReturnType<typeof createDatabase>
 export function createPublicationLeaseStore(database: Database): PublicationLeaseStore {
@@ -44,6 +45,7 @@ export async function readPublicationSnapshot(database: Database, listingId: str
     duplicateCount: sql<number>`(select count(*)::int from platform_listings x where x.product_id=${platformListings.productId}
       and x.account_id=${platformListings.accountId} and x.marketplace=${platformListings.marketplace} and x.archived_at is null)`,
     campaignBlocked: sql<boolean>`${sql.raw(listingHasProtectingCampaignSql('platform_listings.id'))}`,
+    adoptionProtected: sql<boolean>`${sql.raw(adoptionProtectedSql('listing_desired_states', 'platform_listings.id', 'clock_timestamp()'))}`,
   }).from(platformListings)
     .innerJoin(listingDesiredStates, eq(listingDesiredStates.listingId, platformListings.id))
     .leftJoin(listingRemoteStates, eq(listingRemoteStates.listingId, platformListings.id))
